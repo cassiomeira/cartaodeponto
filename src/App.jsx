@@ -572,6 +572,11 @@ const TechnicianView = ({ user, currentUserData, onLogout, companyId }) => {
   const [todayPunches, setTodayPunches] = useState([]);
   const lastPunch = todayPunches.length > 0 ? todayPunches[todayPunches.length - 1] : null;
 
+  // Horario flexivel (colaborador que entra/sai varias vezes ao dia).
+  // So afeta quem tiver a marca no cadastro; para os demais nada muda.
+  const isFlexSchedule = currentUserData?.horarioFlexivel === true;
+  const isWorkingFlex = !!lastPunch && (lastPunch.type === 'entrada' || lastPunch.type === 'volta_almoco');
+
   // Estados para justificativa de hora extra
   const [showJustificationModal, setShowJustificationModal] = useState(false);
   const [justification, setJustification] = useState('');
@@ -781,9 +786,9 @@ const TechnicianView = ({ user, currentUserData, onLogout, companyId }) => {
       return;
     }
 
-    // VERIFICAÇÃO DE HORA EXTRA (apenas para saída)
+    // VERIFICAÇÃO DE HORA EXTRA (apenas para saída) — não se aplica a horário flexível
     const userSchedule = currentUserData?.workSchedule || currentUserData?.schedule;
-    if (type === 'saida' && userSchedule) {
+    if (type === 'saida' && userSchedule && !isFlexSchedule) {
       const now = new Date();
       const dayOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][now.getDay()];
       const todaySchedule = userSchedule[dayOfWeek];
@@ -986,7 +991,11 @@ const TechnicianView = ({ user, currentUserData, onLogout, companyId }) => {
           <div>
             <p className="text-xs text-blue-200 uppercase tracking-wider">Status Atual</p>
             <p className="font-bold text-lg flex items-center gap-2">
-              {lastPunch ? (
+              {isFlexSchedule ? (
+                isWorkingFlex
+                  ? <span className="text-green-300">Trabalhando</span>
+                  : <span className="text-slate-300">Fora / Intervalo</span>
+              ) : lastPunch ? (
                 <>
                   {lastPunch.type === 'entrada' && <span className="text-green-300">Em Trabalho</span>}
                   {lastPunch.type === 'saida_almoco' && <span className="text-yellow-300">Em Almoço</span>}
@@ -1007,7 +1016,16 @@ const TechnicianView = ({ user, currentUserData, onLogout, companyId }) => {
       <div className="p-6 -mt-4 space-y-4">
         {status && <div className="text-center text-sm font-medium text-blue-600 bg-blue-50 py-2 rounded-lg animate-pulse border border-blue-100">{status}</div>}
 
-        {nextAction === 'finalizado' ? (
+        {isFlexSchedule ? (
+          <div className="grid gap-4">
+            {isWorkingFlex ? (
+              <ActionButton type="saida" label="Registrar Saída" icon={LogOut} colorClass="bg-red-600 hover:bg-red-700" active={true} />
+            ) : (
+              <ActionButton type="entrada" label="Registrar Entrada" icon={MapPin} colorClass="bg-green-600 hover:bg-green-700" active={true} />
+            )}
+            <p className="text-center text-xs text-slate-400">Registre entrada e saída livremente ao longo do dia. As horas são somadas por período.</p>
+          </div>
+        ) : nextAction === 'finalizado' ? (
           <div className="bg-green-100 text-green-800 p-6 rounded-xl text-center border border-green-200 shadow-sm">
             <CheckCircle className="mx-auto w-12 h-12 mb-2 text-green-600" />
             <h3 className="font-bold text-lg">Jornada Finalizada</h3>
@@ -1813,6 +1831,22 @@ const ManagerDashboard = ({ currentUserData, onLogout, companyId }) => {
       });
     } catch (error) {
       console.error("Erro ao alterar rastreamento:", error);
+      alert("Erro ao atualizar configuração.");
+    }
+  };
+
+  // Toggle Horário Flexível (colaborador entra/sai várias vezes ao dia)
+  const toggleFlexSchedule = async (user) => {
+    try {
+      const nextState = !(user.horarioFlexivel === true);
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id), {
+        horarioFlexivel: nextState
+      });
+      alert(nextState
+        ? `Horário flexível ATIVADO para ${user.name}. O app dela passa a mostrar só "Registrar Entrada / Registrar Saída".`
+        : `Horário flexível DESATIVADO para ${user.name}.`);
+    } catch (error) {
+      console.error("Erro ao alterar horário flexível:", error);
       alert("Erro ao atualizar configuração.");
     }
   };
@@ -4054,6 +4088,13 @@ const ManagerDashboard = ({ currentUserData, onLogout, companyId }) => {
                               title="Configurar Escala e Almoço"
                             >
                               <Calendar size={18} />
+                            </button>
+                            <button
+                              onClick={() => toggleFlexSchedule(user)}
+                              className={`p-2 rounded-lg transition-colors ${user.horarioFlexivel === true ? 'text-amber-600 hover:bg-amber-50' : 'text-slate-400 hover:text-amber-600 hover:bg-amber-50'}`}
+                              title={user.horarioFlexivel === true ? 'Horário Flexível ATIVO (clique para desativar)' : 'Ativar Horário Flexível (entra/sai várias vezes ao dia)'}
+                            >
+                              <Clock size={18} />
                             </button>
                             <button
                               onClick={() => toggleAdminRole(user)}
