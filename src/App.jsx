@@ -1200,6 +1200,28 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const [holidays, setHolidays] = useState([]); // Lista de feriados
   const [selectedDate, setSelectedDate] = useState(new Date().toISOString().split('T')[0]);
 
+  // LOGOUT AUTOMÁTICO por inatividade (painel esquecido aberto ficava lendo o
+  // Firestore a noite toda, gerando custo). 10 min sem interação -> desloga.
+  const lastActivityRef = useRef(Date.now());
+  useEffect(() => {
+    const IDLE_LIMIT_MS = 10 * 60 * 1000;
+    const markActivity = () => { lastActivityRef.current = Date.now(); };
+    const events = ['mousemove', 'mousedown', 'keydown', 'touchstart', 'scroll', 'wheel'];
+    events.forEach(ev => window.addEventListener(ev, markActivity, { passive: true }));
+
+    const checker = setInterval(() => {
+      if (Date.now() - lastActivityRef.current >= IDLE_LIMIT_MS) {
+        clearInterval(checker);
+        onLogout(); // sem alert: alert bloqueia o JS e impediria o logout num painel esquecido
+      }
+    }, 30000);
+
+    return () => {
+      events.forEach(ev => window.removeEventListener(ev, markActivity));
+      clearInterval(checker);
+    };
+  }, []);
+
   // Estado para fechamento manual
   const [showCloseModal, setShowCloseModal] = useState(false);
   const [selectedUserToClose, setSelectedUserToClose] = useState(null);
