@@ -904,24 +904,40 @@ const TechnicianView = ({ user, currentUserData, onLogout, companyId }) => {
       }
     };
 
-    // Tenta obter GPS com alta precisão
+    // Erro final (após a tentativa de fallback)
+    const onGpsFail = (error) => {
+      console.error("Erro GPS:", error);
+      setStatus('');
+      setLoading(false);
+
+      let msg = "Não foi possível obter sua localização.";
+      if (error.code === 1) msg = "Permissão de localização foi BLOQUEADA.\n\nPara corrigir:\n1. Clique no cadeado 🔒 na barra de endereço (topo da tela).\n2. Ative a opção 'Localização'.\n3. Recarregue a página.";
+      else if (error.code === 2) msg = "Sinal de GPS indisponível. Vá para uma área aberta.";
+      else if (error.code === 3) msg = "O tempo para obter o GPS esgotou. Tente novamente.";
+
+      alert(`ERRO: Localização Obrigatória!\n\n${msg}`);
+    };
+
+    // 1ª tentativa: alta precisão, aceitando posição recente (até 2 min).
+    // Como o app já rastreia em segundo plano, quase sempre há posição pronta -> registro quase instantâneo.
     navigator.geolocation.getCurrentPosition(
       (position) => {
         savePunch(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
       },
       (error) => {
-        console.error("Erro GPS:", error);
-        setStatus('');
-        setLoading(false);
+        if (error.code === 1) { onGpsFail(error); return; } // permissão negada: não adianta tentar de novo
 
-        let msg = "Não foi possível obter sua localização.";
-        if (error.code === 1) msg = "Permissão de localização foi BLOQUEADA.\n\nPara corrigir:\n1. Clique no cadeado 🔒 na barra de endereço (topo da tela).\n2. Ative a opção 'Localização'.\n3. Recarregue a página.";
-        else if (error.code === 2) msg = "Sinal de GPS indisponível. Vá para uma área aberta.";
-        else if (error.code === 3) msg = "O tempo para obter o GPS esgotou. Tente novamente.";
-
-        alert(`ERRO: Localização Obrigatória!\n\n${msg}`);
+        // 2ª tentativa: localização de rede (rápida e funciona em ambiente fechado)
+        setStatus('GPS demorando... usando localização aproximada...');
+        navigator.geolocation.getCurrentPosition(
+          (position) => {
+            savePunch(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
+          },
+          onGpsFail,
+          { enableHighAccuracy: false, timeout: 10000, maximumAge: 300000 }
+        );
       },
-      { enableHighAccuracy: true, timeout: 30000, maximumAge: 0 }
+      { enableHighAccuracy: true, timeout: 15000, maximumAge: 120000 }
     );
   };
 
