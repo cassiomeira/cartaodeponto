@@ -1,33 +1,5 @@
-import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { initializeApp } from 'firebase/app';
-import {
-  getAuth,
-  signInAnonymously,
-  onAuthStateChanged,
-  signInWithCustomToken
-} from 'firebase/auth';
-import {
-  getFirestore,
-  collection,
-  addDoc,
-  query,
-  where,
-  getDocs,
-  setDoc,
-  doc,
-  orderBy,
-  onSnapshot,
-  serverTimestamp,
-  updateDoc,
-  deleteDoc,
-  writeBatch,
-
-  getDoc,
-  arrayUnion,
-  Timestamp
-} from 'firebase/firestore';
-import { getMessaging, getToken, onMessage } from 'firebase/messaging';
-import { getFunctions, httpsCallable } from 'firebase/functions';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import * as api from './api.js';
 import {
   MapPin,
   Clock,
@@ -92,31 +64,7 @@ L.Icon.Default.mergeOptions({
   shadowUrl: markerShadow,
 });
 
-// --- CONFIGURAÇÃO FIREBASE (CHAVES REAIS) ---
-const firebaseConfig = {
-  apiKey: "AIzaSyBM3h7T1Z_rSJfZRBhD71JHYJW7LweOHqc",
-  authDomain: "cartao-de-ponto-5e801.firebaseapp.com",
-  projectId: "cartao-de-ponto-5e801",
-  storageBucket: "cartao-de-ponto-5e801.firebasestorage.app",
-  messagingSenderId: "500861704454",
-  appId: "1:500861704454:web:ac2fa633223078ff15e687",
-  measurementId: "G-KTDZ3SR7FL"
-};
-
-// Inicializa o Firebase com suas chaves
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
-const functions = getFunctions(app);
-let messaging;
-try {
-  messaging = getMessaging(app);
-} catch (e) {
-  console.log("Messaging not supported (probably running in a non-browser env or during build)", e);
-}
-
-// ID fixo para o aplicativo (usado nas coleções do banco)
-const appId = "cartao-de-ponto-5e801";
+// Firebase removido — usando API REST (server/)
 
 // --- UTILITÁRIOS ---
 const formatTime = (date) => {
@@ -176,9 +124,8 @@ const LocationMarker = ({ position, setPosition, radius }) => {
 
 const getDateFromTimestamp = (timestamp) => {
   if (!timestamp) return null;
-  if (timestamp.toDate) return timestamp.toDate(); // Firestore Timestamp
-  if (timestamp instanceof Date) return timestamp; // JS Date
-  if (typeof timestamp === 'string') return new Date(timestamp); // ISO String
+  if (timestamp instanceof Date) return timestamp;
+  if (typeof timestamp === 'string') return new Date(timestamp);
   return null;
 };
 
@@ -208,13 +155,9 @@ const LoginScreen = ({ onLogin }) => {
     setError('');
 
     try {
-      const usersRef = collection(db, 'artifacts', appId, 'public', 'data', 'users');
-      const q = query(usersRef, where('email', '==', email.toLowerCase().trim()));
-      const querySnapshot = await getDocs(q);
-
-      if (!querySnapshot.empty) {
-        const docData = querySnapshot.docs[0];
-        setFoundUser({ id: docData.id, ...docData.data() });
+      const result = await api.checkEmail(email.toLowerCase().trim());
+      if (result.exists) {
+        setFoundUser(result.user);
         setStep('login_password');
       } else {
         setStep('register');
@@ -227,17 +170,20 @@ const LoginScreen = ({ onLogin }) => {
     }
   };
 
-  const handleLoginPassword = (e) => {
+  const handleLoginPassword = async (e) => {
     e.preventDefault();
     if (!password) {
       setError('Digite sua senha.');
       return;
     }
-
-    if (foundUser && foundUser.password === password) {
-      onLogin(foundUser);
-    } else {
-      setError('Senha incorreta.');
+    setLoading(true);
+    try {
+      const user = await api.login(email.toLowerCase().trim(), password);
+      onLogin(user);
+    } catch (err) {
+      setError(err.message || 'Senha incorreta.');
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -246,17 +192,14 @@ const LoginScreen = ({ onLogin }) => {
 
     try {
       setLoading(true);
-      // 1. Registra a justificativa na coleção de 'overtime_logs' (nova coleção para auditoria)
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'overtime_logs'), {
-        userId: currentUserData.id,
-        userName: currentUserData.name,
-        timestamp: serverTimestamp(),
-        justification: justification,
-        date: new Date().toISOString().split('T')[0]
+      await api.createOvertimeLog({
+        user_email: currentUserData.email,
+        user_name: currentUserData.name,
+        date: new Date().toISOString().split('T')[0],
+        type: 'overtime',
+        minutes: 0,
+        description: justification
       });
-
-      // 2. Opcional: Atualizar o status do usuário ou adicionar flag no registro de ponto do dia
-      // Por enquanto, apenas logamos.
 
       alert('Hora extra confirmada e justificada com sucesso!');
       setShowOvertimeModal(false);
@@ -277,34 +220,16 @@ const LoginScreen = ({ onLogin }) => {
 
     setLoading(true);
     try {
-      const isAdmin = email.toLowerCase().trim() === ADMIN_EMAIL;
-      const role = isAdmin ? 'admin' : 'tech';
-
-      // VERIFICAÇÃO DUPLA: Garante que não cria duplicado
-      const usersRef = collection(db, 'artifacts', appId, 'public', 'data', 'users');
-      const q = query(usersRef, where('email', '==', email.toLowerCase().trim()));
-      const querySnapshot = await getDocs(q);
-
-      if (!querySnapshot.empty) {
-        setError('Este e-mail já está cadastrado! Volte e faça login.');
-        setLoading(false);
-        return;
-      }
-
-      const newUser = {
+      const user = await api.register({
         email: email.toLowerCase().trim(),
         name: name.trim(),
         phone: phone.trim(),
-        password: password.trim(),
-        role: role,
-        createdAt: serverTimestamp()
-      };
-
-      const docRef = await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'users'), newUser);
-      onLogin({ id: docRef.id, ...newUser });
+        password: password.trim()
+      });
+      onLogin(user);
     } catch (err) {
       console.error(err);
-      setError('Erro ao realizar cadastro.');
+      setError(err.message || 'Erro ao realizar cadastro.');
     } finally {
       setLoading(false);
     }
@@ -592,17 +517,15 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
                   return;
                 }
 
-                // Atualiza Firestore
-                const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', currentUserData.id);
-                await updateDoc(userRef, {
-                  currentLocation: {
+                await api.updateUser(currentUserData.id, {
+                  current_location: {
                     lat: location.latitude,
                     lng: location.longitude,
-                    timestamp: serverTimestamp(),
+                    timestamp: new Date().toISOString(),
                     accuracy: location.accuracy,
                     provider: 'background-gps'
                   },
-                  lastSeen: serverTimestamp()
+                  last_seen: new Date().toISOString()
                 });
               }
             );
@@ -623,15 +546,14 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
           async (position) => {
             const { latitude, longitude, accuracy } = position.coords;
 
-            const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', currentUserData.id);
-            await updateDoc(userRef, {
-              currentLocation: {
+            await api.updateUser(currentUserData.id, {
+              current_location: {
                 lat: latitude,
                 lng: longitude,
-                timestamp: serverTimestamp(),
+                timestamp: new Date().toISOString(),
                 accuracy: accuracy
               },
-              lastSeen: serverTimestamp()
+              last_seen: new Date().toISOString()
             });
           },
           (error) => {
@@ -668,50 +590,48 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
     };
   }, [currentUserData, user, lastPunch]); // Listener do USUÁRIO ATUAL
 
-  useEffect(() => {
+  const loadTodayPunches = useCallback(async () => {
     if (!currentUserData) return;
+    try {
+      const todayStart = new Date();
+      todayStart.setHours(0, 0, 0, 0);
+      const todayEnd = new Date();
+      todayEnd.setHours(23, 59, 59, 999);
 
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const todayEnd = new Date();
-    todayEnd.setHours(23, 59, 59, 999);
+      const data = await api.fetchPunches({
+        start: todayStart.toISOString(),
+        end: todayEnd.toISOString(),
+        user_email: currentUserData.email
+      });
 
-    const q = query(
-      collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-      where('userEmail', '==', currentUserData.email),
-      where('timestamp', '>=', todayStart),
-      where('timestamp', '<=', todayEnd),
-      orderBy('timestamp', 'asc')
-    );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const myPunchesToday = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })).map(p => {
-        // Verifica Geofencing
+      const myPunchesToday = data.map(p => {
         let isOutOfRange = false;
         let distance = 0;
         if (p.location && currentUserData.allowedLocation) {
-          // Assuming calculateDistance is defined elsewhere in the file or imported
           distance = calculateDistance(
-            p.location.lat,
-            p.location.lng,
-            currentUserData.allowedLocation.lat,
-            currentUserData.allowedLocation.lng
+            p.location.lat, p.location.lng,
+            currentUserData.allowedLocation.lat, currentUserData.allowedLocation.lng
           );
           if (distance > (currentUserData.allowedLocation.radius || 200)) {
             isOutOfRange = true;
           }
         }
-        return { ...p, isOutOfRange, distanceFromAllowed: distance };
-      });
+        return { ...p, isOutOfRange, distanceFromAllowed: distance, dateObj: getDateFromTimestamp(p.timestamp) };
+      }).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));
 
       setTodayPunches(myPunchesToday);
       if (status === 'Carregando...') setStatus('');
-    }, (error) => {
-      console.error("Erro no listener de punches:", error);
+    } catch (error) {
+      console.error("Erro ao buscar punches:", error);
       if (status === 'Carregando...') setStatus('');
-    });
-    return () => unsubscribe();
+    }
   }, [currentUserData]);
+
+  useEffect(() => {
+    loadTodayPunches();
+    const interval = setInterval(loadTodayPunches, 30000);
+    return () => clearInterval(interval);
+  }, [loadTodayPunches]);
 
   const handlePunch = async (type) => {
     setLoading(true);
@@ -809,27 +729,12 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
         const userAgent = navigator?.userAgent || '';
         const deviceType = /Mobi|Android/i.test(userAgent) ? 'Mobile' : 'Desktop';
 
-        const punchData = {
-          userId: user.uid,
-          userEmail: currentUserData.email || user.email || 'no-email',
-          userName: currentUserData.name || 'Unknown',
+        await api.createPunch({
           type: type,
-          timestamp: serverTimestamp(),
           location: { lat, lng, accuracy },
           device: deviceType,
           ...(justificationText && { justification: justificationText })
-        };
-
-        await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'punches'), punchData);
-
-        // Tenta atualizar status se tiver ID, mas não bloqueia se falhar
-        if (currentUserData?.id) {
-          updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', currentUserData.id), {
-            lastAction: type,
-            lastActionTime: serverTimestamp(),
-            lastLocation: { lat, lng, accuracy }
-          }).catch(e => console.warn("Update status falhou (não crítico):", e));
-        }
+        });
 
         setStatus('Ponto registrado com sucesso!');
         setTimeout(() => setStatus(''), 2000);
@@ -1277,9 +1182,9 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const saveTechSchedule = async () => {
     if (!selectedTech) return;
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', selectedTech.id), {
-        workSchedule: techSchedule,
-        autoLunch: techAutoLunch
+      await api.updateUser(selectedTech.id, {
+        work_schedule: techSchedule,
+        auto_lunch: techAutoLunch
       });
       alert('Escala e configurações atualizadas com sucesso!');
       setShowTechModal(false);
@@ -1303,9 +1208,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
     try {
       const newRole = user.role === 'admin' ? 'tech' : 'admin';
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id), {
-        role: newRole
-      });
+      await api.updateUser(user.id, { role: newRole });
       alert(`Usuário ${newRole === 'admin' ? 'promovido para' : 'rebaixado para'} ${newRole === 'admin' ? 'Administrador' : 'Técnico'}.`);
     } catch (error) {
       console.error('Erro ao alterar role:', error);
@@ -1345,7 +1248,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
       if (newPassword.trim()) updates.password = newPassword.trim();
       if (newEmail.trim()) updates.email = newEmail.trim();
 
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', selectedUserForPassword.id), updates);
+      await api.updateUserCredentials(selectedUserForPassword.id, updates);
       alert(`Dados de ${selectedUserForPassword.name} atualizados com sucesso!`);
       setShowPasswordModal(false);
     } catch (error) {
@@ -1379,8 +1282,8 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     if (!selectedUserForLocation || !tempLocation) return;
 
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', selectedUserForLocation.id), {
-        allowedLocation: tempLocation
+      await api.updateUser(selectedUserForLocation.id, {
+        allowed_location: tempLocation
       });
       alert(`Local de trabalho de ${selectedUserForLocation.name} definido com sucesso!`);
       setShowLocationPicker(false);
@@ -1399,47 +1302,12 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const handleSendNotification = async () => {
     if (selectedUsersForNotification.length === 0 || !notificationTitle || !notificationBody) return;
 
-    setIsSendingNotification(true);
-    try {
-      const sendManualNotification = httpsCallable(functions, 'sendManualNotification');
-      const result = await sendManualNotification({
-        userIds: selectedUsersForNotification,
-        title: notificationTitle,
-        body: notificationBody
-      });
-
-      if (result.data.success) {
-        alert('Notificação enviada com sucesso!');
-        setNotificationTitle('');
-        setNotificationBody('');
-        setSelectedUsersForNotification([]);
-      } else {
-        alert('Erro ao enviar notificação: ' + (result.data.message || 'Erro desconhecido'));
-      }
-    } catch (error) {
-      console.error("Erro ao enviar notificação:", error);
-      alert(`Erro ao enviar notificação:\nCódigo: ${error.code}\nMensagem: ${error.message}\n\nVerifique o console para mais detalhes.`);
-    } finally {
-      setIsSendingNotification(false);
-    }
+    alert('Notificações push ainda não disponíveis nesta versão. Em breve!');
+    setIsSendingNotification(false);
   };
 
   const handleForceCheck = async () => {
-    if (!confirm('Deseja forçar a verificação de atrasos e horas extras agora? Isso enviará notificações para quem estiver irregular.')) return;
-
-    setIsSendingNotification(true);
-    try {
-      // Use the imported httpsCallable directly
-      const forceCheck = httpsCallable(functions, 'forceCheckSchedules');
-      const result = await forceCheck();
-
-      alert(`Verificação concluída!\nNotificações enviadas: ${result.data.notificationsSent}`);
-    } catch (error) {
-      console.error("Erro ao forçar verificação:", error);
-      alert(`Erro ao verificar: ${error.message}`);
-    } finally {
-      setIsSendingNotification(false);
-    }
+    alert('Verificação automática ainda não disponível nesta versão. Em breve!');
   };
 
 
@@ -1458,16 +1326,13 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   useEffect(() => {
     const loadSettings = async () => {
       try {
-        const settingsDoc = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'notifications'));
-        if (settingsDoc.exists()) {
-          const data = settingsDoc.data();
-          if (data.delayWindow) setDelayWindow(data.delayWindow);
-          if (data.overtimeWindow) setOvertimeWindow(data.overtimeWindow);
-          if (data.autoLunch) {
-            setAutoLunchEnabled(data.autoLunch.enabled ?? false);
-            setAutoLunchLimit(data.autoLunch.limitTime ?? '15:30');
-            setAutoLunchMinutes(data.autoLunch.minutes ?? 60);
-          }
+        const data = await api.fetchSettings();
+        if (data.delayWindow) setDelayWindow(data.delayWindow);
+        if (data.overtimeWindow) setOvertimeWindow(data.overtimeWindow);
+        if (data.autoLunch) {
+          setAutoLunchEnabled(data.autoLunch.enabled ?? false);
+          setAutoLunchLimit(data.autoLunch.limitTime ?? '15:30');
+          setAutoLunchMinutes(data.autoLunch.minutes ?? 60);
         }
       } catch (error) {
         console.error("Erro ao carregar configurações:", error);
@@ -1478,15 +1343,15 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const saveNotificationSettings = async () => {
     try {
-      await setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'settings', 'notifications'), {
-        delayWindow,
-        overtimeWindow,
-        autoLunch: {
+      await api.saveSettings({
+        delay_window: delayWindow,
+        overtime_window: overtimeWindow,
+        auto_lunch: {
           enabled: autoLunchEnabled,
           limitTime: autoLunchLimit,
           minutes: autoLunchMinutes
         }
-      }, { merge: true });
+      });
       alert('Configurações salvas com sucesso!');
     } catch (error) {
       console.error("Erro ao salvar configurações:", error);
@@ -1536,7 +1401,6 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const savePunchEdits = async () => {
     if (!editingUser || !editingDate) return;
 
-    // Validação básica
     for (const p of editingPunches) {
       if (!p.time) {
         alert("Todos os registros devem ter um horário.");
@@ -1544,55 +1408,21 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
       }
     }
 
-    // Validação de Email
     if (!editingUser.email) {
       alert("Erro: Usuário sem e-mail cadastrado. Não é possível editar.");
       return;
     }
 
     try {
-      const batch = writeBatch(db);
-
-      // Solução: Buscar no Firestore todos os punches desse usuário nessa data e deletar.
-      const startOfDay = new Date(editingDate + 'T00:00:00');
-      const endOfDay = new Date(editingDate + 'T23:59:59');
-
-      // FIX: Usar o estado local 'punches' para filtrar os IDs a serem deletados.
-      // Isso evita o erro de "Missing Index" no Firestore para queries compostas (email + timestamp).
-      // Como já temos todos os punches carregados na memória, é seguro e mais rápido.
-      const punchesToDelete = punches.filter(p => {
-        if (p.userEmail !== editingUser.email) return false;
-        if (!p.dateObj) return false;
-        return p.dateObj >= startOfDay && p.dateObj <= endOfDay;
+      await api.editDayPunches({
+        user_email: editingUser.email,
+        user_name: editingUser.name,
+        date: editingDate,
+        punches: editingPunches.map(p => ({ type: p.type, time: p.time }))
       });
-
-      punchesToDelete.forEach(p => {
-        const ref = doc(db, 'artifacts', appId, 'public', 'data', 'punches', p.id);
-        batch.delete(ref);
-      });
-
-      // 2. Criar os novos punches
-      editingPunches.forEach(p => {
-        const [hours, minutes] = p.time.split(':');
-        // FIX: Criar data baseada no início do dia local para evitar problemas de timezone
-        const dateObj = new Date(editingDate + 'T00:00:00');
-        dateObj.setHours(parseInt(hours), parseInt(minutes), 0, 0);
-
-        const newPunchRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'punches'));
-        batch.set(newPunchRef, {
-          userEmail: editingUser.email,
-          userName: editingUser.name,
-          type: p.type,
-          timestamp: dateObj,
-          location: null, // Edição manual não tem GPS
-          editedByAdmin: true,
-          editedAt: serverTimestamp()
-        });
-      });
-
-      await batch.commit();
       alert("Registros atualizados com sucesso!");
       setShowEditPunchModal(false);
+      loadPunches();
     } catch (error) {
       console.error("Erro ao salvar edições:", error);
       alert(`Erro ao salvar edições: ${error.message}`);
@@ -1610,75 +1440,16 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     if (!window.confirm(`Registrar FÉRIAS para ${editingUser.name} iniciando em ${formatDate(editingDate)} por ${vacationDays} dias?\n\nISSO SUBSTITUIRÁ TODOS OS REGISTROS NESTE PERÍODO.`)) return;
 
     try {
-      const batch = writeBatch(db);
-      const startDate = new Date(editingDate + 'T00:00:00');
-
-      // Loop pelos dias de férias
-      for (let i = 0; i < vacationDays; i++) {
-        const currentDate = new Date(startDate);
-        currentDate.setDate(startDate.getDate() + i);
-        const dateStr = currentDate.toISOString().split('T')[0];
-
-        const startOfDay = new Date(dateStr + 'T00:00:00');
-        const endOfDay = new Date(dateStr + 'T23:59:59');
-
-        // 1. Deletar registros existentes (precisamos buscar no banco pois podem ser dias futuros que não estão na memória)
-        // Como o batch tem limite de 500, e férias podem ser 30 dias, e cada dia pode ter 4 punches... 30*4 = 120. OK.
-        // Mas precisamos buscar os IDs primeiro.
-        // Para simplificar e evitar muitas leituras, vamos fazer uma query para o range todo.
-        // Mas queries em loop são ruins.
-
-        // Melhor: Fazer uma query única para o período todo.
-      }
-
-      // Abordagem Otimizada (sem Index Composto):
-      // 1. Buscar todos os punches do período (de TODOS os usuários)
-      // O Firestore cria índices automáticos para campos individuais.
-      // Consultar apenas por timestamp (range) funciona sem índice composto.
-      // Depois filtramos por email no cliente.
-      const endDate = new Date(startDate);
-      endDate.setDate(startDate.getDate() + vacationDays);
-
-      const q = query(
-        collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-        where('timestamp', '>=', startDate),
-        where('timestamp', '<', endDate)
-      );
-
-      const snapshot = await getDocs(q);
-
-      // Filtra em memória para deletar apenas os do usuário atual
-      snapshot.docs.forEach(doc => {
-        const data = doc.data();
-        if (data.userEmail === editingUser.email) {
-          batch.delete(doc.ref);
-        }
+      await api.registerVacation({
+        user_email: editingUser.email,
+        user_name: editingUser.name,
+        start_date: editingDate,
+        days: vacationDays
       });
-
-      // 2. Criar novos punches de Férias
-      for (let i = 0; i < vacationDays; i++) {
-        const currentDate = new Date(startDate);
-        currentDate.setDate(startDate.getDate() + i);
-
-        // Pular Finais de Semana? Geralmente férias contam dias corridos.
-        // O usuário pediu "quantos dias", então assume-se dias corridos.
-
-        const newPunchRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'punches'));
-        batch.set(newPunchRef, {
-          userEmail: editingUser.email,
-          userName: editingUser.name,
-          type: 'ferias',
-          timestamp: currentDate, // Meio dia ou 00:00? 00:00 ok.
-          location: null,
-          editedByAdmin: true,
-          editedAt: serverTimestamp()
-        });
-      }
-
-      await batch.commit();
       alert("Férias registradas com sucesso!");
       setShowEditPunchModal(false);
       setShowVacationInput(false);
+      loadPunches();
     } catch (error) {
       console.error("Erro ao registrar férias:", error);
       alert(`Erro ao registrar férias: ${error.message}`);
@@ -1694,9 +1465,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
       const nextState = user.trackingEnabled === false ? true : false;
 
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id), {
-        trackingEnabled: nextState
-      });
+      await api.updateUser(user.id, { tracking_enabled: nextState });
     } catch (error) {
       console.error("Erro ao alterar rastreamento:", error);
       alert("Erro ao atualizar configuração.");
@@ -1718,53 +1487,12 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     if (!confirmDelete) return;
 
     try {
-      const batch = writeBatch(db);
-      let userDocRef = null;
-      let userEmail = user.email;
-
-      // Se não tiver ID, buscar o usuário pelo nome ou email
       if (!user.id) {
-        console.log("Buscando usuário órfão pelo nome:", user.name);
-        const usersRef = collection(db, 'artifacts', appId, 'public', 'data', 'users');
-        const q = query(usersRef, where('name', '==', user.name));
-        const snapshot = await getDocs(q);
-
-        if (snapshot.empty) {
-          throw new Error("Usuário não encontrado no banco de dados.");
-        }
-
-        userDocRef = snapshot.docs[0].ref;
-        userEmail = snapshot.docs[0].data().email || user.name; // Usa nome como fallback
-        console.log("Usuário encontrado:", userDocRef.id);
-      } else {
-        userDocRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', user.id);
+        throw new Error("Usuário sem ID. Não é possível excluir.");
       }
-
-      // 1. Deletar todos os punches do usuário
-      const punchesQuery = userEmail
-        ? query(
-          collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-          where('userEmail', '==', userEmail)
-        )
-        : query(
-          collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-          where('userName', '==', user.name)
-        );
-
-      const punchesSnapshot = await getDocs(punchesQuery);
-
-      // Adicionar deleções ao batch
-      punchesSnapshot.docs.forEach((punchDoc) => {
-        batch.delete(punchDoc.ref);
-      });
-
-      // 2. Deletar o documento do usuário
-      batch.delete(userDocRef);
-
-      // Executar todas as deleções
-      await batch.commit();
-
-      alert(`Técnico "${user.name}" e ${punchesSnapshot.size} registro(s) de ponto foram excluídos com sucesso.`);
+      await api.deleteUser(user.id);
+      alert(`Técnico "${user.name}" e todos os seus registros foram excluídos com sucesso.`);
+      loadUsers();
     } catch (error) {
       console.error('Erro ao deletar usuário:', error);
       alert(`Erro ao excluir técnico: ${error.message}`);
@@ -1784,9 +1512,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     if (!selectedUserForCity) return;
 
     try {
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', selectedUserForCity.id), {
-        city: newCity.trim()
-      });
+      await api.updateUser(selectedUserForCity.id, { city: newCity.trim() });
       setShowCityModal(false);
       setNewCity('');
       setSelectedUserForCity(null);
@@ -1804,46 +1530,58 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   };
 
   // Buscar Usuários
-  useEffect(() => {
-    const qUsers = query(collection(db, 'artifacts', appId, 'public', 'data', 'users'));
-    const unsubscribe = onSnapshot(qUsers, (snapshot) => {
-      const users = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      setAllUsers(users); // Agora inclui todos os usuários (admin e tech)
-    });
-    return () => unsubscribe();
+  const loadUsers = useCallback(async () => {
+    try {
+      const users = await api.fetchUsers();
+      setAllUsers(users);
+    } catch (error) {
+      console.error("Erro ao buscar usuários:", error);
+    }
   }, []);
 
-  // Estado para Relatórios (declarado antes do useEffect que o usa)
+  useEffect(() => {
+    loadUsers();
+    const interval = setInterval(loadUsers, 30000);
+    return () => clearInterval(interval);
+  }, [loadUsers]);
+
+  // Estado para Relatórios
   const [reportMonth, setReportMonth] = useState(new Date().toISOString().slice(0, 7));
 
   // Buscar Pontos (filtrado pelo mês do relatório)
-  useEffect(() => {
-    const [year, month] = reportMonth.split('-').map(Number);
-    const monthStart = new Date(year, month - 1, 1);
-    const monthEnd = new Date(year, month, 0, 23, 59, 59, 999);
+  const loadPunches = useCallback(async () => {
+    try {
+      const [year, month] = reportMonth.split('-').map(Number);
+      const monthStart = new Date(year, month - 1, 1);
+      const monthEnd = new Date(year, month, 0, 23, 59, 59, 999);
 
-    const q = query(
-      collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-      where('timestamp', '>=', monthStart),
-      where('timestamp', '<=', monthEnd),
-      orderBy('timestamp', 'desc')
-    );
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data(), dateObj: getDateFromTimestamp(doc.data().timestamp) }));
-      setPunches(data);
-    }, (error) => console.error(error));
-    return () => unsubscribe();
+      const data = await api.fetchPunches({
+        start: monthStart.toISOString(),
+        end: monthEnd.toISOString()
+      });
+      setPunches(data.map(p => ({ ...p, dateObj: getDateFromTimestamp(p.timestamp) })));
+    } catch (error) {
+      console.error("Erro ao buscar pontos:", error);
+    }
   }, [reportMonth]);
 
-  // Buscar Feriados
   useEffect(() => {
-    const q = query(collection(db, 'artifacts', appId, 'public', 'data', 'holidays'));
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const data = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    loadPunches();
+  }, [loadPunches]);
+
+  // Buscar Feriados
+  const loadHolidays = useCallback(async () => {
+    try {
+      const data = await api.fetchHolidays();
       setHolidays(data);
-    }, (error) => console.error("Erro ao buscar feriados:", error));
-    return () => unsubscribe();
+    } catch (error) {
+      console.error("Erro ao buscar feriados:", error);
+    }
   }, []);
+
+  useEffect(() => {
+    loadHolidays();
+  }, [loadHolidays]);
 
   // Importar Feriados Nacionais
   const importNationalHolidays = async () => {
@@ -1880,15 +1618,10 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
       { date: '2026-12-25', name: 'Natal' }
     ];
 
-    const batch = writeBatch(db);
-    nationalHolidays.forEach(h => {
-      const ref = doc(collection(db, 'artifacts', appId, 'public', 'data', 'holidays'));
-      batch.set(ref, h);
-    });
-
     try {
-      await batch.commit();
+      await api.importHolidaysBulk(nationalHolidays);
       alert("Feriados importados com sucesso!");
+      loadHolidays();
     } catch (error) {
       console.error("Erro ao importar feriados:", error);
       alert("Erro ao importar feriados.");
@@ -1899,24 +1632,23 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const [newHolidayDate, setNewHolidayDate] = useState('');
   const [newHolidayName, setNewHolidayName] = useState('');
 
-  const addHoliday = async () => {
+  const handleAddHoliday = async () => {
     if (!newHolidayDate || !newHolidayName) return alert("Preencha data e nome.");
     try {
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'holidays'), {
-        date: newHolidayDate,
-        name: newHolidayName
-      });
+      await api.addHoliday(newHolidayDate, newHolidayName);
       setNewHolidayDate('');
       setNewHolidayName('');
+      loadHolidays();
     } catch (error) {
       alert("Erro ao adicionar feriado.");
     }
   };
 
-  const deleteHoliday = async (id) => {
+  const handleDeleteHoliday = async (id) => {
     if (!window.confirm("Excluir este feriado?")) return;
     try {
-      await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'holidays', id));
+      await api.deleteHoliday(id);
+      loadHolidays();
     } catch (error) {
       alert("Erro ao excluir feriado.");
     }
@@ -1927,17 +1659,16 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     if (!window.confirm(`Confirmar registro de FALTA para ${user.name}? Isso gerará um saldo negativo de 8 horas para o dia de hoje.`)) return;
 
     try {
-      await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'punches'), {
-        userId: user.id || user.email, // Fallback se não tiver ID
-        userEmail: user.email,
-        userName: user.name,
+      await api.createPunchAdmin({
+        user_email: user.email,
+        user_name: user.name,
         type: 'falta',
-        timestamp: Timestamp.now(),
+        timestamp: new Date().toISOString(),
         device: 'Painel Gestor',
-        created_at: Timestamp.now(),
         justification: 'Falta registrada pelo gestor'
       });
       alert('Falta registrada com sucesso.');
+      loadPunches();
     } catch (error) {
       console.error("Erro ao registrar falta:", error);
       alert("Erro ao registrar falta.");
@@ -2019,50 +1750,28 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
     setProcessingClose(true);
     try {
-      // Cria data combinando a data selecionada com a hora digitada (Formato ISO Local)
       const closeDate = new Date(`${selectedDate}T${manualCloseTime}:00`);
-
-      const userId = selectedUserToClose.punches[0]?.userId || 'manual_admin';
       const userEmail = selectedUserToClose.email;
       const userName = selectedUserToClose.name;
 
-      const batch = writeBatch(db);
-      const punchesCollection = collection(db, 'artifacts', appId, 'public', 'data', 'punches');
-
-      // Se o usuário estiver em almoço, precisamos fechar o almoço primeiro
       if (selectedUserToClose.status === 'Em Almoço') {
-        // Adiciona Volta do Almoço (1 segundo antes da saída para garantir ordem, se necessário, mas mesmo timestamp ok)
-        const lunchBackRef = doc(punchesCollection);
-        batch.set(lunchBackRef, {
-          userId,
-          userEmail,
-          userName,
-          type: 'volta_almoco',
-          timestamp: closeDate,
-          location: null,
-          device: 'Ajuste Manual Gestor (Auto Volta)',
-          created_at: serverTimestamp() // Importante para ordenação se timestamps forem iguais
+        await api.createPunchAdmin({
+          user_email: userEmail, user_name: userName,
+          type: 'volta_almoco', timestamp: closeDate.toISOString(),
+          device: 'Ajuste Manual Gestor (Auto Volta)'
         });
       }
 
-      // Adiciona Saída Final
-      const exitRef = doc(punchesCollection);
-      batch.set(exitRef, {
-        userId,
-        userEmail,
-        userName,
-        type: 'saida',
-        timestamp: closeDate,
-        location: null,
-        device: 'Ajuste Manual Gestor',
-        created_at: serverTimestamp()
+      await api.createPunchAdmin({
+        user_email: userEmail, user_name: userName,
+        type: 'saida', timestamp: closeDate.toISOString(),
+        device: 'Ajuste Manual Gestor'
       });
-
-      await batch.commit();
 
       setShowCloseModal(false);
       setSelectedUserToClose(null);
       alert('Dia encerrado com sucesso!');
+      loadPunches();
     } catch (error) {
       console.error("Erro ao fechar dia:", error);
       alert("Erro ao encerrar dia.");
@@ -2347,9 +2056,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
       setFaceStatus('Salvando descritor facial...');
       const descriptorArray = Array.from(detection.descriptor);
 
-      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', faceTarget.id), {
-        faceDescriptor: descriptorArray
-      });
+      await api.updateUser(faceTarget.id, { face_descriptor: descriptorArray });
 
       setFaceStatus('Rosto cadastrado com sucesso!');
       setTimeout(() => closeFaceModal(), 2000);
@@ -2364,31 +2071,18 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     if (!newUser.name || !newUser.email || !newUser.password) return alert("Preencha nome, email e senha.");
     setIsAddingUser(true);
     try {
-      const emailNorm = newUser.email.toLowerCase().trim();
-
-      // Verifica se ja existe
-      const usersRef = collection(db, 'artifacts', appId, 'public', 'data', 'users');
-      const existing = await getDocs(query(usersRef, where('email', '==', emailNorm)));
-      if (!existing.empty) {
-        alert("Este email ja esta cadastrado.");
-        setIsAddingUser(false);
-        return;
-      }
-
-      await addDoc(usersRef, {
-        name: newUser.name.trim(),
-        email: emailNorm,
-        password: newUser.password.trim(),
-        phone: newUser.phone.trim(),
-        role: newUser.role,
-        createdAt: serverTimestamp(),
-        active: true,
-        trackingEnabled: true
+      await api.addUser({
+        email: newUser.email,
+        name: newUser.name,
+        phone: newUser.phone,
+        password: newUser.password,
+        role: newUser.role
       });
 
       alert("Tecnico cadastrado com sucesso!");
       setShowAddUserModal(false);
       setNewUser({ name: '', email: '', password: '', phone: '', role: 'tech' });
+      loadUsers();
     } catch (error) {
       console.error("Erro ao cadastrar tecnico:", error);
       alert("Erro ao cadastrar: " + error.message);
@@ -2407,18 +2101,12 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
       const selectedMonthEnd = new Date(year, month, 0, 23, 59, 59, 999);
       const accumulationStart = new Date(2025, 11, 1); // 01/12/2025
 
-      // Busca todos os pontos do periodo (corte -> fim do mes selecionado)
-      const punchesSnap = await getDocs(query(
-        collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-        where('timestamp', '>=', accumulationStart),
-        where('timestamp', '<=', selectedMonthEnd),
-        orderBy('timestamp', 'asc')
-      ));
-      const allP = punchesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+      const allP = (await api.fetchPunches({
+        start: accumulationStart.toISOString(),
+        end: selectedMonthEnd.toISOString()
+      })).map(p => ({ ...p, timestamp: p.timestamp }));
 
-      // Busca todas as compras de horas
-      const compSnap = await getDocs(collection(db, 'artifacts', appId, 'public', 'data', 'compensations'));
-      const allComp = compSnap.docs.map(d => d.data());
+      const allComp = await api.fetchCompensations();
 
       const today = new Date(); today.setHours(23, 59, 59, 999);
       const techs = allUsers.filter(u => u.role !== 'admin').sort((a, b) => (a.name || '').localeCompare(b.name || ''));
@@ -2489,18 +2177,19 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const reportUserObj = useMemo(() => allUsers.find(u => u.id === reportUser), [allUsers, reportUser]);
 
-  useEffect(() => {
+  const loadCompensations = useCallback(async () => {
     if (!reportUserObj) { setCompensations([]); return; }
-    const q = query(
-      collection(db, 'artifacts', appId, 'public', 'data', 'compensations'),
-      where('userEmail', '==', reportUserObj.email),
-      orderBy('date', 'desc')
-    );
-    const unsub = onSnapshot(q, (snap) => {
-      setCompensations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-    }, (err) => console.error("Erro compensations:", err));
-    return () => unsub();
+    try {
+      const data = await api.fetchCompensations(reportUserObj.email);
+      setCompensations(data);
+    } catch (err) {
+      console.error("Erro compensations:", err);
+    }
   }, [reportUserObj]);
+
+  useEffect(() => {
+    loadCompensations();
+  }, [loadCompensations]);
 
   const handleAddCompensation = async () => {
     const hours = parseInt(compHours) || 0;
@@ -2510,15 +2199,14 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
     const totalMs = (hours * 3600000) + (minutes * 60000);
 
-    await addDoc(collection(db, 'artifacts', appId, 'public', 'data', 'compensations'), {
-      userEmail: reportUserObj.email,
-      userName: reportUserObj.name,
-      hoursMs: totalMs,
+    await api.addCompensation({
+      user_email: reportUserObj.email,
+      user_name: reportUserObj.name,
+      hours_ms: totalMs,
       description: compDescription || 'Compra de horas',
-      date: compDate,
-      createdAt: serverTimestamp(),
-      createdBy: currentUserData.email
+      date: compDate
     });
+    loadCompensations();
 
     setCompHours(''); setCompMinutes(''); setCompDescription(''); setShowCompensationModal(false);
     alert(`${hours}h${minutes > 0 ? minutes + 'min' : ''} abatidas do saldo de ${reportUserObj.name}.`);
@@ -2526,7 +2214,8 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const handleDeleteCompensation = async (compId) => {
     if (!confirm('Remover este abatimento?')) return;
-    await deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'compensations', compId));
+    await api.deleteCompensation(compId);
+    loadCompensations();
   };
 
   const totalCompensationsMs = useMemo(() => {
@@ -2729,16 +2418,11 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
     setLoadingBalance(true);
 
-    const q = query(
-      collection(db, 'artifacts', appId, 'public', 'data', 'punches'),
-      where('userEmail', '==', reportUserObj.email),
-      where('timestamp', '>=', accumulationStart),
-      where('timestamp', '<', selectedMonthStart),
-      orderBy('timestamp', 'asc')
-    );
-
-    getDocs(q).then(snapshot => {
-      const allPrevPunches = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+    api.fetchPunches({
+      start: accumulationStart.toISOString(),
+      end: selectedMonthStart.toISOString(),
+      user_email: reportUserObj.email
+    }).then(allPrevPunches => {
 
       if (allPrevPunches.length === 0) {
         setPreviousBalanceMs(0);
@@ -3035,11 +2719,12 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                                       onClick={async () => {
                                         if (!confirm(`Deseja desvincular o aparelho de ${userObj.name}?\n\nIsso permitirá que ele cadastre um novo celular no próximo login.`)) return;
                                         try {
-                                          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', userObj.id), {
-                                            trustedDeviceId: null,
-                                            trustedDeviceModel: null
+                                          await api.updateUser(userObj.id, {
+                                            trusted_device_id: null,
+                                            trusted_device_model: null
                                           });
                                           alert("Aparelho desvinculado com sucesso!");
+                                          loadUsers();
                                         } catch (e) {
                                           alert("Erro ao desvincular.");
                                         }
@@ -3751,7 +3436,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                   />
                 </div>
                 <button
-                  onClick={addHoliday}
+                  onClick={handleAddHoliday}
                   className="bg-green-600 hover:bg-green-700 text-white px-6 py-2 rounded-lg font-bold text-sm transition-colors h-[38px]"
                 >
                   Adicionar
@@ -3773,7 +3458,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                         <td className="px-4 py-3 font-mono">{formatDate(new Date(h.date + 'T12:00:00'))}</td>
                         <td className="px-4 py-3 font-bold">{h.name}</td>
                         <td className="px-4 py-3 text-right">
-                          <button onClick={() => deleteHoliday(h.id)} className="text-red-500 hover:text-red-700 p-1">
+                          <button onClick={() => handleDeleteHoliday(h.id)} className="text-red-500 hover:text-red-700 p-1">
                             <Trash2 size={18} />
                           </button>
                         </td>
@@ -4859,165 +4544,52 @@ export default function App() {
 
   useEffect(() => {
     const initAuth = async () => {
-      // 1. Tenta recuperar sessão persistente do localStorage
-      const savedUserId = localStorage.getItem('ponto_app_user_id');
-
-      if (savedUserId) {
+      const token = api.getSavedToken();
+      const savedUser = localStorage.getItem('ponto_user');
+      if (token && savedUser) {
         try {
-          const userDoc = await getDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', savedUserId));
-          if (userDoc.exists()) {
-            setCurrentUserData({ id: userDoc.id, ...userDoc.data() });
+          const parsed = JSON.parse(savedUser);
+          // Valida que o token ainda funciona buscando users
+          const users = await api.fetchUsers();
+          const me = users.find(u => u.id === parsed.id);
+          if (me) {
+            setCurrentUserData(me);
+            setUser({ uid: me.id });
           } else {
-            localStorage.removeItem('ponto_app_user_id'); // Limpa se usuário não existir mais
+            api.logout();
           }
-        } catch (error) {
-          console.error("Erro ao recuperar sessão:", error);
+        } catch {
+          api.logout();
         }
       }
-
-      // 2. Inicializa Auth do Firebase (para anônimo/custom token)
-      if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-        try { await signInWithCustomToken(auth, __initial_auth_token); }
-        catch (e) { await signInAnonymously(auth); }
-      } else { await signInAnonymously(auth); }
-    };
-
-    initAuth();
-
-    const unsubscribe = onAuthStateChanged(auth, (u) => {
-      setUser(u);
       setAuthInitialized(true);
-    });
-    return () => unsubscribe();
+    };
+    initAuth();
   }, []);
 
   const [notificationsBlocked, setNotificationsBlocked] = useState(false);
 
-  // --- NOTIFICAÇÕES (FCM) ---
+  // Notificações push (FCM removido - será reimplementado com web push próprio)
   useEffect(() => {
-    const setupNotifications = async () => {
-      if (!user || !currentUserData) return;
-
-      try {
-        if (Capacitor.isNativePlatform()) {
-          // --- LÓGICA NATIVA (ANDROID/IOS) ---
-          const permStatus = await PushNotifications.checkPermissions();
-
-          let permission = permStatus.receive;
-          if (permission === 'prompt') {
-            permission = (await PushNotifications.requestPermissions()).receive;
-          }
-
-          if (permission !== 'granted') {
-            // Se for técnico, bloqueia
-            if (currentUserData.role !== 'admin') {
-              setNotificationsBlocked(true);
-            }
-          } else {
-            setNotificationsBlocked(false);
-            await PushNotifications.register();
-
-            // Listener para obter o token
-            await PushNotifications.addListener('registration', async (token) => {
-              console.log('Push Registration Token:', token.value);
-              const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', currentUserData.id);
-              await updateDoc(userRef, {
-                fcmTokens: arrayUnion(token.value)
-              });
-            });
-
-            await PushNotifications.addListener('registrationError', (err) => {
-              console.error('Push Registration Error:', err);
-            });
-
-            // Listener para notificações recebidas (Foreground)
-            await PushNotifications.addListener('pushNotificationReceived', (notification) => {
-              console.log('Push Received:', notification);
-              // Verifica se é ação de hora extra
-              if (notification.data && notification.data.action === 'overtime_confirm') {
-                // O listener no TechnicianView vai pegar isso?
-                // Não, precisamos disparar um evento ou usar um estado global.
-                // Mas como o TechnicianView também tem acesso ao messaging, vamos tentar manter simples.
-                // Para native, o 'messaging' do firebase-js-sdk pode não disparar.
-                // Vamos usar um CustomEvent para comunicar com o TechnicianView
-                window.dispatchEvent(new CustomEvent('native-push-received', { detail: notification }));
-              } else {
-                alert(`🔔 ${notification.title}\n${notification.body}`);
-              }
-            });
-
-            // Listener para clique na notificação
-            await PushNotifications.addListener('pushNotificationActionPerformed', (notification) => {
-              console.log('Push Action Performed:', notification);
-              if (notification.notification.data && notification.notification.data.action === 'overtime_confirm') {
-                window.dispatchEvent(new CustomEvent('native-push-received', { detail: notification.notification }));
-              }
-            });
-          }
-        } else {
-          // --- LÓGICA WEB (PWA) ---
-          if (messaging) {
-            const permission = await Notification.requestPermission();
-            if (permission !== 'granted') {
-              if (currentUserData.role !== 'admin') {
-                setNotificationsBlocked(true);
-              }
-            } else {
-              setNotificationsBlocked(false);
-              const token = await getToken(messaging).catch(e => console.log("Erro ao obter token Web:", e));
-              if (token) {
-                const userRef = doc(db, 'artifacts', appId, 'public', 'data', 'users', currentUserData.id);
-                await updateDoc(userRef, {
-                  fcmTokens: arrayUnion(token)
-                });
-              }
-            }
-            // Listener Web
-            onMessage(messaging, (payload) => {
-              console.log('Mensagem recebida (Web):', payload);
-              // Dispara evento compatível
-              const notificationData = {
-                title: payload.notification.title,
-                body: payload.notification.body,
-                data: payload.data
-              };
-              window.dispatchEvent(new CustomEvent('native-push-received', { detail: notificationData }));
-            });
-          }
-        }
-      } catch (err) {
-        console.error('Erro ao configurar notificações:', err);
-      }
-    };
-
-    setupNotifications();
-  }, [user, currentUserData]);
+    if (!currentUserData) return;
+    // Por enquanto, notificações desabilitadas no Coolify
+    setNotificationsBlocked(false);
+  }, [currentUserData]);
 
   const handleLogin = async (data) => {
     setCurrentUserData(data);
-    localStorage.setItem('ponto_app_user_id', data.id);
+    setUser({ uid: data.id });
+    localStorage.setItem('ponto_user', JSON.stringify(data));
 
-    // --- DEVICE LOCKING: Bind device on Login ---
     if (Capacitor.isNativePlatform()) {
       try {
         const idObj = await Device.getId();
         const currentDeviceId = idObj.uuid;
-        console.log("Device ID (Login):", currentDeviceId);
-
-        // Se o usuário ainda não tem um dispositivo confiável, VINCULAR AGORA
         if (!data.trustedDeviceId) {
           const info = await Device.getInfo();
-          await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', data.id), {
-            trustedDeviceId: currentDeviceId,
-            trustedDeviceModel: info.model || 'Unknown'
+          await api.updateUser(data.id, {
+            trusted_device_id: currentDeviceId,
           });
-          console.log("Dispositivo vinculado com sucesso:", currentDeviceId);
-        } else {
-          // Se já tem, verificamos (Opcional: avisar se for diferente, mas login geralmente libera)
-          if (data.trustedDeviceId !== currentDeviceId) {
-            console.warn("Aviso: Logando em dispositivo diferente do vinculado.");
-            // Não bloqueamos o login por enquanto, apenas o Ponto.
-          }
         }
       } catch (err) {
         console.error("Erro ao verificar dispositivo no login:", err);
@@ -5027,7 +4599,8 @@ export default function App() {
 
   const handleLogout = () => {
     setCurrentUserData(null);
-    localStorage.removeItem('ponto_app_user_id');
+    setUser(null);
+    api.logout();
   };
 
   if (!authInitialized) return <div className="min-h-screen flex items-center justify-center bg-slate-900 text-white"><div className="animate-spin h-8 w-8 border-4 border-blue-500 border-t-transparent rounded-full"></div></div>;

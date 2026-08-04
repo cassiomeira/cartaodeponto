@@ -23,6 +23,10 @@ CREATE TABLE users (
   auto_lunch JSONB DEFAULT '{"override": false, "enabled": false, "limitTime": "15:30", "deductionMinutes": 60}',
   tracking_enabled BOOLEAN DEFAULT TRUE,
   trusted_device_id VARCHAR(255),
+  trusted_device_model VARCHAR(255),
+  current_location JSONB,
+  allowed_location JSONB,
+  last_seen TIMESTAMPTZ,
   fcm_token VARCHAR(500),
   face_descriptor JSONB,
   last_action VARCHAR(50),
@@ -39,7 +43,7 @@ CREATE TABLE punches (
   user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   user_email VARCHAR(255) NOT NULL,
   user_name VARCHAR(255) NOT NULL,
-  type VARCHAR(50) NOT NULL CHECK (type IN ('entrada', 'saida', 'almoco_ida', 'almoco_volta', 'ferias', 'auto_lunch')),
+  type VARCHAR(50) NOT NULL CHECK (type IN ('entrada', 'saida', 'saida_almoco', 'volta_almoco', 'ferias', 'falta', 'folga', 'atestado', 'justificativa_hora_extra', 'auto_lunch', 'lunch_offline')),
   timestamp TIMESTAMPTZ NOT NULL,
   location JSONB,
   device VARCHAR(50),
@@ -86,6 +90,21 @@ CREATE TABLE overtime_logs (
   description TEXT,
   created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+-- Compensacoes (abatimento de horas)
+CREATE TABLE compensations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  user_email VARCHAR(255) NOT NULL,
+  user_name VARCHAR(255) NOT NULL,
+  hours_ms BIGINT NOT NULL,
+  description TEXT,
+  date DATE NOT NULL,
+  created_by VARCHAR(255),
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_compensations_email ON compensations(user_email);
 
 -- Empresa padrao Netcar
 INSERT INTO companies (name, slug, admin_email) VALUES ('Netcar Telecom', 'netcar', 'cassiomeiraelis@gmail.com');

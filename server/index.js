@@ -27,6 +27,50 @@ async function autoMigrate() {
       console.log('Migration completed');
     } else {
       console.log('Database already migrated');
+
+      // Migration v2: add missing columns and tables
+      const v2 = [];
+
+      // Add columns to users if missing
+      const { rows: cols } = await pool.query(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'users'"
+      );
+      const existing = new Set(cols.map(c => c.column_name));
+      if (!existing.has('trusted_device_model')) v2.push("ALTER TABLE users ADD COLUMN trusted_device_model VARCHAR(255)");
+      if (!existing.has('current_location')) v2.push("ALTER TABLE users ADD COLUMN current_location JSONB");
+      if (!existing.has('allowed_location')) v2.push("ALTER TABLE users ADD COLUMN allowed_location JSONB");
+      if (!existing.has('last_seen')) v2.push("ALTER TABLE users ADD COLUMN last_seen TIMESTAMPTZ");
+
+      // Create compensations table if missing
+      const { rows: compTable } = await pool.query(
+        "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'compensations')"
+      );
+      if (!compTable[0].exists) {
+        v2.push(`CREATE TABLE compensations (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+          user_email VARCHAR(255) NOT NULL,
+          user_name VARCHAR(255) NOT NULL,
+          hours_ms BIGINT NOT NULL,
+          description TEXT,
+          date DATE NOT NULL,
+          created_by VARCHAR(255),
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        )`);
+        v2.push("CREATE INDEX idx_compensations_email ON compensations(user_email)");
+      }
+
+      // Fix punch type CHECK constraint to include all types
+      v2.push("ALTER TABLE punches DROP CONSTRAINT IF EXISTS punches_type_check");
+      v2.push("ALTER TABLE punches ADD CONSTRAINT punches_type_check CHECK (type IN ('entrada', 'saida', 'saida_almoco', 'volta_almoco', 'ferias', 'falta', 'folga', 'atestado', 'justificativa_hora_extra', 'auto_lunch', 'lunch_offline'))");
+
+      if (v2.length > 0) {
+        console.log(`Running ${v2.length} v2 migrations...`);
+        for (const sql of v2) {
+          await pool.query(sql).catch(e => console.warn('v2 migration step skipped:', e.message));
+        }
+        console.log('v2 migrations done');
+      }
     }
   } catch (err) {
     console.error('Migration error:', err.message);
@@ -143,7 +187,8 @@ app.post('/api/auth/register', async (req, res) => {
 app.get('/api/users', authMiddleware, async (req, res) => {
   const { rows } = await pool.query(
     `SELECT id, email, name, phone, role, city, work_schedule, auto_lunch,
-            tracking_enabled, trusted_device_id, face_descriptor,
+            tracking_enabled, trusted_device_id, trusted_device_model,
+            face_descriptor, current_location, allowed_location, last_seen,
             last_action, last_action_time, last_location, created_at
      FROM users WHERE company_id = $1 ORDER BY name`,
     [req.user.company_id]
@@ -156,8 +201,10 @@ app.patch('/api/users/:id', authMiddleware, async (req, res) => {
   const { id } = req.params;
   const allowed = [
     'name', 'phone', 'city', 'role', 'work_schedule', 'auto_lunch',
-    'tracking_enabled', 'trusted_device_id', 'fcm_token', 'face_descriptor',
-    'last_action', 'last_action_time', 'last_location'
+    'tracking_enabled', 'trusted_device_id', 'trusted_device_model',
+    'fcm_token', 'face_descriptor',
+    'last_action', 'last_action_time', 'last_location',
+    'current_location', 'allowed_location', 'last_seen', 'email'
   ];
 
   // Técnicos só podem atualizar seus próprios campos limitados
@@ -189,17 +236,54 @@ app.patch('/api/users/:id', authMiddleware, async (req, res) => {
   res.json({ ok: true });
 });
 
-// Alterar senha (admin)
+// Alterar senha (admin) — also supports updating email in same call
 app.patch('/api/users/:id/password', authMiddleware, adminOnly, async (req, res) => {
-  const { password } = req.body;
-  if (!password) return res.status(400).json({ error: 'Senha obrigatória' });
+  const { password, email } = req.body;
+  if (!password && !email) return res.status(400).json({ error: 'Senha ou email obrigatório' });
 
-  const hashed = await bcrypt.hash(password, 10);
+  const sets = [];
+  const vals = [];
+  let idx = 1;
+
+  if (password) {
+    const hashed = await bcrypt.hash(password, 10);
+    sets.push(`password = $${idx}`);
+    vals.push(hashed);
+    idx++;
+  }
+  if (email) {
+    sets.push(`email = $${idx}`);
+    vals.push(email.toLowerCase().trim());
+    idx++;
+  }
+
+  vals.push(req.params.id, req.user.company_id);
   await pool.query(
-    'UPDATE users SET password = $1 WHERE id = $2 AND company_id = $3',
-    [hashed, req.params.id, req.user.company_id]
+    `UPDATE users SET ${sets.join(', ')} WHERE id = $${idx} AND company_id = $${idx + 1}`,
+    vals
   );
   res.json({ ok: true });
+});
+
+// Criar user (admin)
+app.post('/api/users', authMiddleware, adminOnly, async (req, res) => {
+  const { email, name, phone, password, role } = req.body;
+  if (!email || !name || !password) return res.status(400).json({ error: 'email, name e password obrigatórios' });
+
+  const emailNorm = email.toLowerCase().trim();
+  const { rows: existing } = await pool.query(
+    'SELECT id FROM users WHERE company_id = $1 AND email = $2',
+    [req.user.company_id, emailNorm]
+  );
+  if (existing.length > 0) return res.status(409).json({ error: 'Email já cadastrado' });
+
+  const hashed = await bcrypt.hash(password, 10);
+  const { rows } = await pool.query(
+    `INSERT INTO users (company_id, email, name, phone, password, role, tracking_enabled)
+     VALUES ($1, $2, $3, $4, $5, $6, true) RETURNING id, email, name, phone, role`,
+    [req.user.company_id, emailNorm, name.trim(), phone?.trim() || '', hashed, role || 'tech']
+  );
+  res.status(201).json(rows[0]);
 });
 
 // Deletar user e seus punches (admin)
@@ -207,8 +291,13 @@ app.delete('/api/users/:id', authMiddleware, adminOnly, async (req, res) => {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
+    // Get user email for compensations cleanup
+    const { rows: uRows } = await client.query('SELECT email FROM users WHERE id = $1 AND company_id = $2', [req.params.id, req.user.company_id]);
     await client.query('DELETE FROM punches WHERE user_id = $1 AND company_id = $2', [req.params.id, req.user.company_id]);
     await client.query('DELETE FROM overtime_logs WHERE user_id = $1 AND company_id = $2', [req.params.id, req.user.company_id]);
+    if (uRows.length > 0) {
+      await client.query('DELETE FROM compensations WHERE user_email = $1 AND company_id = $2', [uRows[0].email, req.user.company_id]);
+    }
     await client.query('DELETE FROM users WHERE id = $1 AND company_id = $2', [req.params.id, req.user.company_id]);
     await client.query('COMMIT');
     res.json({ ok: true });
@@ -431,6 +520,57 @@ app.put('/api/settings', authMiddleware, adminOnly, async (req, res) => {
     [req.user.company_id, delay_window || 60, overtime_window || 120, JSON.stringify(auto_lunch || {})]
   );
   res.json(rows[0]);
+});
+
+// Admin cria punch para qualquer user (manual close, falta, etc)
+app.post('/api/punches/admin', authMiddleware, adminOnly, async (req, res) => {
+  const { user_email, user_name, type, timestamp, device, justification } = req.body;
+  if (!user_email || !type || !timestamp) return res.status(400).json({ error: 'user_email, type e timestamp obrigatórios' });
+
+  const { rows } = await pool.query(
+    `INSERT INTO punches (company_id, user_id, user_email, user_name, type, timestamp, device, justification, edited_by_admin, edited_at)
+     VALUES ($1, (SELECT id FROM users WHERE company_id = $1 AND email = $2 LIMIT 1), $2, $3, $4, $5, $6, $7, true, NOW()) RETURNING *`,
+    [req.user.company_id, user_email, user_name || '', type, timestamp, device || null, justification || null]
+  );
+  res.status(201).json(rows[0]);
+});
+
+// ============================
+// COMPENSATIONS
+// ============================
+
+app.get('/api/compensations', authMiddleware, async (req, res) => {
+  const { user_email } = req.query;
+  let sql = 'SELECT * FROM compensations WHERE company_id = $1';
+  const vals = [req.user.company_id];
+  let idx = 2;
+
+  if (user_email) {
+    sql += ` AND user_email = $${idx}`;
+    vals.push(user_email);
+    idx++;
+  }
+
+  sql += ' ORDER BY date DESC';
+  const { rows } = await pool.query(sql, vals);
+  res.json(rows);
+});
+
+app.post('/api/compensations', authMiddleware, adminOnly, async (req, res) => {
+  const { user_email, user_name, hours_ms, description, date } = req.body;
+  if (!user_email || !hours_ms || !date) return res.status(400).json({ error: 'user_email, hours_ms e date obrigatórios' });
+
+  const { rows } = await pool.query(
+    `INSERT INTO compensations (company_id, user_email, user_name, hours_ms, description, date, created_by)
+     VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+    [req.user.company_id, user_email, user_name || '', hours_ms, description || '', date, req.user.email]
+  );
+  res.status(201).json(rows[0]);
+});
+
+app.delete('/api/compensations/:id', authMiddleware, adminOnly, async (req, res) => {
+  await pool.query('DELETE FROM compensations WHERE id = $1 AND company_id = $2', [req.params.id, req.user.company_id]);
+  res.json({ ok: true });
 });
 
 // ============================
