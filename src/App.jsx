@@ -2254,37 +2254,45 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   // Cadastro facial
   const [showFaceModal, setShowFaceModal] = useState(false);
   const [faceTarget, setFaceTarget] = useState(null);
-  const [faceModelsLoaded, setFaceModelsLoaded] = useState(false);
   const [faceStatus, setFaceStatus] = useState('');
   const [faceCapturing, setFaceCapturing] = useState(false);
   const faceVideoRef = useRef(null);
   const faceStreamRef = useRef(null);
+  const faceModelsReadyRef = useRef(false);
 
-  const loadFaceModels = async () => {
-    if (faceModelsLoaded) return true;
-    try {
-      await Promise.all([
-        faceapi.nets.tinyFaceDetector.loadFromUri('/models'),
-        faceapi.nets.faceLandmark68Net.loadFromUri('/models'),
-        faceapi.nets.faceRecognitionNet.loadFromUri('/models'),
-      ]);
-      setFaceModelsLoaded(true);
-      return true;
-    } catch (e) {
-      console.error('Erro ao carregar modelos faciais:', e);
-      setFaceStatus('Erro ao carregar modelos de IA.');
-      return false;
-    }
-  };
+  // Pré-carrega modelos em segundo plano ao montar o painel admin
+  useEffect(() => {
+    const preload = async () => {
+      try {
+        await faceapi.nets.tinyFaceDetector.loadFromUri('/models');
+        await faceapi.nets.faceLandmark68Net.loadFromUri('/models');
+        await faceapi.nets.faceRecognitionNet.loadFromUri('/models');
+        faceModelsReadyRef.current = true;
+        console.log('Modelos faciais carregados em segundo plano.');
+      } catch (e) {
+        console.warn('Falha ao pré-carregar modelos faciais:', e);
+      }
+    };
+    preload();
+  }, []);
 
   const openFaceModal = async (user) => {
     setFaceTarget(user);
-    setFaceStatus('Carregando modelos de IA...');
     setFaceCapturing(false);
     setShowFaceModal(true);
 
-    const ok = await loadFaceModels();
-    if (!ok) return;
+    if (!faceModelsReadyRef.current) {
+      setFaceStatus('Modelos de IA ainda carregando, aguarde...');
+      const ok = await new Promise((resolve) => {
+        let elapsed = 0;
+        const check = setInterval(() => {
+          elapsed += 500;
+          if (faceModelsReadyRef.current) { clearInterval(check); resolve(true); }
+          else if (elapsed >= 30000) { clearInterval(check); resolve(false); }
+        }, 500);
+      });
+      if (!ok) { setFaceStatus('Erro: modelos não carregaram. Recarregue a página.'); return; }
+    }
 
     setFaceStatus('Iniciando câmera...');
     try {
@@ -2292,9 +2300,11 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
         video: { width: 640, height: 480, facingMode: 'user' }
       });
       faceStreamRef.current = stream;
-      if (faceVideoRef.current) {
-        faceVideoRef.current.srcObject = stream;
-      }
+      setTimeout(() => {
+        if (faceVideoRef.current) {
+          faceVideoRef.current.srcObject = stream;
+        }
+      }, 100);
       setFaceStatus('Posicione o rosto do técnico e clique em Capturar.');
     } catch (e) {
       setFaceStatus('Erro ao acessar câmera. Verifique permissões.');
