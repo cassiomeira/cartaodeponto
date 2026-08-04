@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import bcrypt from 'bcryptjs';
+import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
 import pool from './db.js';
@@ -13,12 +14,37 @@ const PORT = process.env.PORT || 3000;
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 
-// Serve frontend estático (em produção, /dist é copiado para ../dist no Dockerfile)
+// Auto-migrate on startup
+async function autoMigrate() {
+  try {
+    const { rows } = await pool.query(
+      "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'companies')"
+    );
+    if (!rows[0].exists) {
+      console.log('Running initial migration...');
+      const sql = readFileSync(join(__dirname, 'schema.sql'), 'utf-8');
+      await pool.query(sql);
+      console.log('Migration completed');
+    } else {
+      console.log('Database already migrated');
+    }
+  } catch (err) {
+    console.error('Migration error:', err.message);
+  }
+}
+await autoMigrate();
+
+// Serve frontend estático
 app.use(express.static(join(__dirname, '..', 'dist')));
 
 // Health check
-app.get('/api/health', (req, res) => {
-  res.json({ status: 'ok', time: new Date().toISOString() });
+app.get('/api/health', async (req, res) => {
+  try {
+    await pool.query('SELECT 1');
+    res.json({ status: 'ok', db: 'connected', time: new Date().toISOString() });
+  } catch {
+    res.status(503).json({ status: 'error', db: 'disconnected' });
+  }
 });
 
 // ============================
