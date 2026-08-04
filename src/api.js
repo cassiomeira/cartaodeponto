@@ -128,7 +128,10 @@ export async function registerVacation({ user_email, user_name, start_date, days
 // Holidays
 export async function fetchHolidays() {
   const data = await request('/api/holidays');
-  return transformKeys(data);
+  return transformKeys(data).map(h => ({
+    ...h,
+    date: h.date ? h.date.substring(0, 10) : h.date
+  }));
 }
 
 export async function addHoliday(date, name) {
@@ -163,7 +166,11 @@ export async function fetchCompensations(user_email) {
   const params = new URLSearchParams();
   if (user_email) params.set('user_email', user_email);
   const data = await request(`/api/compensations?${params}`);
-  return transformKeys(data).map(c => ({ ...c, hoursMs: Number(c.hoursMs) }));
+  return transformKeys(data).map(c => ({
+    ...c,
+    hoursMs: Number(c.hoursMs),
+    date: c.date ? c.date.substring(0, 10) : c.date
+  }));
 }
 
 export async function addCompensation({ user_email, user_name, hours_ms, description, date }) {
