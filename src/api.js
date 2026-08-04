@@ -44,14 +44,22 @@ async function request(path, opts = {}) {
   const headers = { 'Content-Type': 'application/json', ...opts.headers };
   if (_token) headers['Authorization'] = `Bearer ${_token}`;
   const res = await fetch(`${API_BASE}${path}`, { ...opts, headers });
-  if (res.status === 401) {
-    setToken(null);
-    localStorage.removeItem('ponto_user');
-    window.location.reload();
-    throw new Error('Sessão expirada');
+  if (!res.ok) {
+    let errMsg;
+    try {
+      const errData = await res.json();
+      errMsg = errData.error || `Erro ${res.status}`;
+    } catch {
+      errMsg = `Erro ${res.status}`;
+    }
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      setToken(null);
+      localStorage.removeItem('ponto_user');
+      window.location.reload();
+    }
+    throw new Error(errMsg);
   }
   const data = await res.json();
-  if (!res.ok) throw new Error(data.error || `Erro ${res.status}`);
   return data;
 }
 
