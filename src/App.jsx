@@ -133,16 +133,17 @@ const getDateFromTimestamp = (timestamp) => {
 
 // 1. Tela de Login / Cadastro com SENHA
 const LoginScreen = ({ onLogin }) => {
-  const [step, setStep] = useState('check_email'); // check_email, login_password, register
+  const [step, setStep] = useState('check_email'); // check_email, login_password, choose_company, not_found
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [name, setName] = useState('');
-  const [phone, setPhone] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [foundUser, setFoundUser] = useState(null);
-
-  const ADMIN_EMAIL = 'cassiomeiraelis@gmail.com'; // Super admin protegido
+  const [companies, setCompanies] = useState([]);
+  const [selectedCompanyId, setSelectedCompanyId] = useState(null);
+  const [companyName, setCompanyName] = useState('');
+  const [adminName, setAdminName] = useState('');
+  const [adminPhone, setAdminPhone] = useState('');
 
   const checkEmail = async (e) => {
     e.preventDefault();
@@ -157,14 +158,49 @@ const LoginScreen = ({ onLogin }) => {
     try {
       const result = await api.checkEmail(email.toLowerCase().trim());
       if (result.exists) {
-        setFoundUser(result.user);
-        setStep('login_password');
+        if (result.multiple) {
+          setCompanies(result.companies);
+          setStep('choose_company');
+        } else {
+          setFoundUser(result.user);
+          setSelectedCompanyId(null);
+          setStep('login_password');
+        }
       } else {
-        setStep('register');
+        setStep('not_found');
       }
     } catch (err) {
       console.error(err);
       setError(`Erro ao verificar e-mail: ${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSelectCompany = (company) => {
+    setFoundUser({ id: company.userId, name: company.userName, companyName: company.name });
+    setSelectedCompanyId(company.id);
+    setStep('login_password');
+  };
+
+  const handleRegisterCompany = async (e) => {
+    e.preventDefault();
+    if (!companyName.trim() || !email.trim() || !adminName.trim() || !password.trim()) {
+      setError('Preencha todos os campos obrigatórios.');
+      return;
+    }
+    setLoading(true);
+    try {
+      const user = await api.registerCompany({
+        company_name: companyName.trim(),
+        admin_email: email.toLowerCase().trim(),
+        admin_name: adminName.trim(),
+        admin_phone: adminPhone.trim(),
+        password: password.trim()
+      });
+      onLogin(user);
+    } catch (err) {
+      setError(err.message || 'Erro ao cadastrar empresa.');
     } finally {
       setLoading(false);
     }
@@ -178,58 +214,10 @@ const LoginScreen = ({ onLogin }) => {
     }
     setLoading(true);
     try {
-      const user = await api.login(email.toLowerCase().trim(), password);
+      const user = await api.login(email.toLowerCase().trim(), password, selectedCompanyId);
       onLogin(user);
     } catch (err) {
       setError(err.message || 'Senha incorreta.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleConfirmOvertime = async (justification) => {
-    if (!currentUserData || !currentUserData.id) return;
-
-    try {
-      setLoading(true);
-      await api.createOvertimeLog({
-        user_email: currentUserData.email,
-        user_name: currentUserData.name,
-        date: new Date().toISOString().split('T')[0],
-        type: 'overtime',
-        minutes: 0,
-        description: justification
-      });
-
-      alert('Hora extra confirmada e justificada com sucesso!');
-      setShowOvertimeModal(false);
-    } catch (error) {
-      console.error("Erro ao confirmar hora extra:", error);
-      alert("Erro ao salvar justificativa. Tente novamente.");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const handleRegister = async (e) => {
-    e.preventDefault();
-    if (!name.trim() || !phone.trim() || !password.trim()) {
-      setError('Preencha todos os campos.');
-      return;
-    }
-
-    setLoading(true);
-    try {
-      const user = await api.register({
-        email: email.toLowerCase().trim(),
-        name: name.trim(),
-        phone: phone.trim(),
-        password: password.trim()
-      });
-      onLogin(user);
-    } catch (err) {
-      console.error(err);
-      setError(err.message || 'Erro ao realizar cadastro.');
     } finally {
       setLoading(false);
     }
@@ -279,6 +267,45 @@ const LoginScreen = ({ onLogin }) => {
             >
               {loading ? <span className="animate-spin h-5 w-5 border-2 border-white border-t-transparent rounded-full" /> : <>Continuar <ArrowRight size={20} /></>}
             </button>
+            <button type="button" onClick={() => { setStep('register_company'); setError(''); }} className="w-full text-sm text-blue-600 hover:text-blue-800 mt-3 font-medium">
+              Sou uma nova empresa e quero me cadastrar
+            </button>
+          </form>
+        )}
+
+        {step === 'register_company' && (
+          <form onSubmit={handleRegisterCompany} className="space-y-4 animate-in fade-in slide-in-from-right-8">
+            <div className="text-center mb-2">
+              <span className="inline-block px-3 py-1 bg-green-50 text-green-700 text-xs font-bold rounded-full mb-2">Nova Empresa</span>
+              <p className="text-sm text-slate-600">Cadastre sua empresa para começar a usar o sistema.</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Nome da Empresa</label>
+              <input type="text" required className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="Ex: Empresa Telecom" value={companyName} onChange={(e) => setCompanyName(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-500 mb-1">E-mail do Administrador</label>
+              <input type="email" required className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="admin@empresa.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Nome Completo</label>
+              <input type="text" required className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="Ex: João Silva" value={adminName} onChange={(e) => setAdminName(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Telefone</label>
+              <input type="tel" className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="(00) 00000-0000" value={adminPhone} onChange={(e) => setAdminPhone(e.target.value)} />
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">Crie uma Senha</label>
+              <div className="relative">
+                <Lock className="absolute left-3 top-2.5 text-slate-400" size={16} />
+                <input type="password" required className="w-full pl-9 pr-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none" placeholder="Mínimo 6 caracteres" value={password} onChange={(e) => setPassword(e.target.value)} />
+              </div>
+            </div>
+            <button type="submit" disabled={loading} className="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-3 rounded-lg transition-all shadow-lg mt-2">
+              {loading ? <span className="animate-spin h-5 w-5 border-2 border-white border-t-transparent rounded-full" /> : 'Cadastrar Empresa'}
+            </button>
+            <button type="button" onClick={() => { setStep('check_email'); setError(''); }} className="w-full text-center text-xs text-slate-500 mt-1">Voltar ao login</button>
           </form>
         )}
 
@@ -287,6 +314,7 @@ const LoginScreen = ({ onLogin }) => {
             <div className="text-center mb-2">
               <p className="text-sm text-slate-500">Bem-vindo de volta,</p>
               <p className="font-bold text-slate-800 text-lg">{foundUser?.name}</p>
+              {foundUser?.companyName && <p className="text-xs text-blue-600">{foundUser.companyName}</p>}
             </div>
 
             <div>
@@ -317,64 +345,44 @@ const LoginScreen = ({ onLogin }) => {
           </form>
         )}
 
-        {step === 'register' && (
-          <form onSubmit={handleRegister} className="space-y-4 animate-in fade-in slide-in-from-right-8">
+        {step === 'choose_company' && (
+          <div className="space-y-4 animate-in fade-in slide-in-from-right-8">
             <div className="text-center mb-2">
-              <span className="inline-block px-3 py-1 bg-blue-50 text-blue-700 text-xs font-bold rounded-full mb-2">
-                Primeiro Acesso
-              </span>
+              <p className="text-sm text-slate-500">Selecione a empresa</p>
+              <p className="font-bold text-slate-800">{email}</p>
+            </div>
+            {companies.map(c => (
+              <button
+                key={c.id}
+                onClick={() => handleSelectCompany(c)}
+                className="w-full text-left p-4 bg-slate-50 hover:bg-blue-50 border border-slate-200 hover:border-blue-300 rounded-xl transition-colors"
+              >
+                <p className="font-bold text-slate-800">{c.name}</p>
+                <p className="text-sm text-slate-500">Entrar como {c.userName}</p>
+              </button>
+            ))}
+            <button type="button" onClick={() => setStep('check_email')} className="w-full text-sm text-slate-500 hover:text-slate-800 mt-2">
+              Trocar de conta
+            </button>
+          </div>
+        )}
+
+        {step === 'not_found' && (
+          <div className="space-y-6 animate-in fade-in slide-in-from-right-8 text-center">
+            <div className="bg-amber-50 p-6 rounded-xl border border-amber-200">
+              <AlertTriangle size={40} className="text-amber-500 mx-auto mb-3" />
+              <p className="font-bold text-slate-800 mb-2">E-mail não cadastrado</p>
               <p className="text-sm text-slate-600">
-                Defina sua senha para acessar como
-                <strong className="text-slate-800"> {email === ADMIN_EMAIL ? 'Gestor' : 'Técnico'}</strong>.
+                O e-mail <strong>{email}</strong> não foi encontrado no sistema.
+              </p>
+              <p className="text-sm text-slate-500 mt-3">
+                Solicite o cadastro ao seu gestor para obter acesso.
               </p>
             </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-500 mb-1">E-mail</label>
-              <input type="text" value={email} disabled className="w-full px-4 py-2 bg-slate-100 border border-slate-200 rounded-lg text-slate-500 text-sm" />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Nome Completo</label>
-              <input
-                type="text" required
-                className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none"
-                placeholder="Ex: João Silva"
-                value={name} onChange={(e) => setName(e.target.value)}
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Telefone</label>
-              <input
-                type="tel" required
-                className="w-full px-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none"
-                placeholder="(00) 00000-0000"
-                value={phone} onChange={(e) => setPhone(e.target.value)}
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">Crie uma Senha</label>
-              <div className="relative">
-                <Lock className="absolute left-3 top-2.5 text-slate-400" size={16} />
-                <input
-                  type="password" required
-                  className="w-full pl-9 pr-4 py-2 rounded-lg border border-slate-300 focus:ring-2 focus:ring-blue-500 outline-none"
-                  placeholder="Mínimo 6 caracteres"
-                  value={password} onChange={(e) => setPassword(e.target.value)}
-                />
-              </div>
-            </div>
-
-            <button
-              type="submit" disabled={loading}
-              className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-lg transition-all shadow-lg mt-4"
-            >
-              {loading ? <span className="animate-spin h-5 w-5 border-2 border-white border-t-transparent rounded-full" /> : 'Finalizar Cadastro'}
+            <button type="button" onClick={() => { setStep('check_email'); setError(''); }} className="w-full bg-slate-200 hover:bg-slate-300 text-slate-700 font-bold py-3 rounded-lg transition-all">
+              Voltar
             </button>
-            <button type="button" onClick={() => setStep('check_email')} className="w-full text-center text-xs text-slate-500 mt-2">Voltar</button>
-          </form>
+          </div>
         )}
       </div>
     </div>
@@ -1364,22 +1372,27 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const [editingPunches, setEditingPunches] = useState([]);
   const [editingUser, setEditingUser] = useState(null);
   const [editingDate, setEditingDate] = useState(null);
+  const [dayObservation, setDayObservation] = useState('');
 
-  const openEditPunchModal = (user, dateStr, dailyPunches) => {
+  const openEditPunchModal = async (user, dateStr, dailyPunches) => {
     setEditingUser(user);
     setEditingDate(dateStr);
 
-    // Prepara os dados para edição
-    // Se não houver punches, inicia vazio
     const formattedPunches = dailyPunches.map(p => ({
       id: p.id,
       type: p.type,
       time: formatTime(getDateFromTimestamp(p.timestamp)),
-      original: p // Guarda referência para deletar se necessário
+      original: p
     })).sort((a, b) => a.time.localeCompare(b.time));
 
     setEditingPunches(formattedPunches);
+    setDayObservation('');
     setShowEditPunchModal(true);
+
+    try {
+      const obs = await api.fetchObservations({ user_email: user.email, date: dateStr });
+      if (obs.length > 0) setDayObservation(obs[0].observation || '');
+    } catch {}
   };
 
   const handleAddPunchRow = () => {
@@ -1419,6 +1432,11 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
         user_name: editingUser.name,
         date: editingDate,
         punches: editingPunches.map(p => ({ type: p.type, time: p.time }))
+      });
+      await api.saveObservation({
+        user_email: editingUser.email,
+        date: editingDate,
+        observation: dayObservation
       });
       alert("Registros atualizados com sucesso!");
       setShowEditPunchModal(false);
@@ -1631,13 +1649,25 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   // Adicionar Feriado Manual
   const [newHolidayDate, setNewHolidayDate] = useState('');
   const [newHolidayName, setNewHolidayName] = useState('');
+  const [newHolidayCities, setNewHolidayCities] = useState([]);
+
+  const availableCities = useMemo(() => {
+    const cities = new Set();
+    allUsers.forEach(u => { if (u.city) cities.add(u.city); if (u.cidade) cities.add(u.cidade); });
+    return [...cities].sort();
+  }, [allUsers]);
+
+  const toggleHolidayCity = (city) => {
+    setNewHolidayCities(prev => prev.includes(city) ? prev.filter(c => c !== city) : [...prev, city]);
+  };
 
   const handleAddHoliday = async () => {
     if (!newHolidayDate || !newHolidayName) return alert("Preencha data e nome.");
     try {
-      await api.addHoliday(newHolidayDate, newHolidayName);
+      await api.addHoliday(newHolidayDate, newHolidayName, newHolidayCities);
       setNewHolidayDate('');
       setNewHolidayName('');
+      setNewHolidayCities([]);
       loadHolidays();
     } catch (error) {
       alert("Erro ao adicionar feriado.");
@@ -2224,9 +2254,14 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   // Função auxiliar para obter horas esperadas
   const getExpectedWorkHours = (dayOfWeek, user, date) => {
-    // Verifica se é feriado
     const dateStr = date.toISOString().split('T')[0];
-    const isHoliday = holidays.some(h => h.date === dateStr);
+    const userCity = user?.city || user?.cidade;
+    const isHoliday = holidays.some(h => {
+      if (h.date !== dateStr) return false;
+      if (!h.cities || h.cities.length === 0) return true;
+      if (!userCity) return false;
+      return h.cities.includes(userCity);
+    });
     if (isHoliday) return 0;
 
     // Se for ferias, a expectativa é 0 (será tratado no dailyStats, mas aqui ajuda se precisarmos)
@@ -3415,32 +3450,51 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                 </button>
               </div>
 
-              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 mb-6 flex gap-4 items-end">
-                <div className="flex-1">
-                  <label className="block text-xs font-bold text-slate-500 mb-1">Data</label>
-                  <input
-                    type="date"
-                    value={newHolidayDate}
-                    onChange={(e) => setNewHolidayDate(e.target.value)}
-                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                  />
+              <div className="bg-slate-50 p-4 rounded-xl border border-slate-200 mb-6 space-y-3">
+                <div className="flex gap-4 items-end">
+                  <div className="flex-1">
+                    <label className="block text-xs font-bold text-slate-500 mb-1">Data</label>
+                    <input
+                      type="date"
+                      value={newHolidayDate}
+                      onChange={(e) => setNewHolidayDate(e.target.value)}
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <div className="flex-[2]">
+                    <label className="block text-xs font-bold text-slate-500 mb-1">Nome do Feriado</label>
+                    <input
+                      type="text"
+                      value={newHolidayName}
+                      onChange={(e) => setNewHolidayName(e.target.value)}
+                      placeholder="Ex: Aniversário da Cidade"
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
+                    />
+                  </div>
+                  <button
+                    onClick={handleAddHoliday}
+                    className="bg-green-600 hover:bg-green-700 text-white px-6 py-2 rounded-lg font-bold text-sm transition-colors h-[38px]"
+                  >
+                    Adicionar
+                  </button>
                 </div>
-                <div className="flex-[2]">
-                  <label className="block text-xs font-bold text-slate-500 mb-1">Nome do Feriado</label>
-                  <input
-                    type="text"
-                    value={newHolidayName}
-                    onChange={(e) => setNewHolidayName(e.target.value)}
-                    placeholder="Ex: Aniversário da Cidade"
-                    className="w-full border border-slate-300 rounded-lg px-3 py-2 text-sm"
-                  />
-                </div>
-                <button
-                  onClick={handleAddHoliday}
-                  className="bg-green-600 hover:bg-green-700 text-white px-6 py-2 rounded-lg font-bold text-sm transition-colors h-[38px]"
-                >
-                  Adicionar
-                </button>
+                {availableCities.length > 0 && (
+                  <div>
+                    <label className="block text-xs font-bold text-slate-500 mb-1">Cidades (vazio = todas)</label>
+                    <div className="flex flex-wrap gap-2">
+                      {availableCities.map(city => (
+                        <button
+                          key={city}
+                          type="button"
+                          onClick={() => toggleHolidayCity(city)}
+                          className={`px-3 py-1 rounded-full text-xs font-bold transition-colors ${newHolidayCities.includes(city) ? 'bg-blue-600 text-white' : 'bg-slate-200 text-slate-600 hover:bg-slate-300'}`}
+                        >
+                          {city}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="overflow-x-auto">
@@ -3449,6 +3503,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                     <tr className="text-xs text-slate-500 uppercase tracking-wider bg-slate-50 border-b border-slate-100">
                       <th className="px-4 py-3 font-semibold">Data</th>
                       <th className="px-4 py-3 font-semibold">Nome</th>
+                      <th className="px-4 py-3 font-semibold">Cidades</th>
                       <th className="px-4 py-3 font-semibold text-right">Ações</th>
                     </tr>
                   </thead>
@@ -3457,6 +3512,12 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                       <tr key={h.id} className="hover:bg-slate-50">
                         <td className="px-4 py-3 font-mono">{formatDate(new Date(h.date + 'T12:00:00'))}</td>
                         <td className="px-4 py-3 font-bold">{h.name}</td>
+                        <td className="px-4 py-3">
+                          {(!h.cities || h.cities.length === 0)
+                            ? <span className="text-xs text-slate-400">Todas</span>
+                            : <div className="flex flex-wrap gap-1">{h.cities.map(c => <span key={c} className="px-2 py-0.5 bg-blue-100 text-blue-700 rounded-full text-xs">{c}</span>)}</div>
+                          }
+                        </td>
                         <td className="px-4 py-3 text-right">
                           <button onClick={() => handleDeleteHoliday(h.id)} className="text-red-500 hover:text-red-700 p-1">
                             <Trash2 size={18} />
@@ -3466,7 +3527,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                     ))}
                     {holidays.length === 0 && (
                       <tr>
-                        <td colSpan="3" className="px-4 py-8 text-center text-slate-400">
+                        <td colSpan="4" className="px-4 py-8 text-center text-slate-400">
                           Nenhum feriado cadastrado.
                         </td>
                       </tr>
@@ -4117,6 +4178,16 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                         </div>
                       </div>
                     )}
+                  </div>
+
+                  <div className="bg-amber-50 p-3 rounded-xl border border-amber-200">
+                    <label className="block text-xs font-bold text-amber-700 mb-1">Observação do Dia</label>
+                    <textarea
+                      value={dayObservation}
+                      onChange={(e) => setDayObservation(e.target.value)}
+                      placeholder="Ex: Técnico saiu mais cedo por motivo X..."
+                      className="w-full border border-amber-300 rounded-lg px-3 py-2 text-sm resize-none h-16 focus:ring-2 focus:ring-amber-500 outline-none"
+                    />
                   </div>
 
                   <div className="flex gap-3">

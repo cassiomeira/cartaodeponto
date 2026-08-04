@@ -60,6 +60,30 @@ async function autoMigrate() {
         v2.push("CREATE INDEX idx_compensations_email ON compensations(user_email)");
       }
 
+      // Add cities column to holidays if missing
+      const { rows: holCols } = await pool.query(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'holidays'"
+      );
+      const holExisting = new Set(holCols.map(c => c.column_name));
+      if (!holExisting.has('cities')) v2.push("ALTER TABLE holidays ADD COLUMN cities JSONB DEFAULT '[]'");
+
+      // Create daily_observations table if missing
+      const { rows: obsTable } = await pool.query(
+        "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'daily_observations')"
+      );
+      if (!obsTable[0].exists) {
+        v2.push(`CREATE TABLE daily_observations (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+          user_email VARCHAR(255) NOT NULL,
+          date DATE NOT NULL,
+          observation TEXT NOT NULL DEFAULT '',
+          updated_by VARCHAR(255),
+          updated_at TIMESTAMPTZ DEFAULT NOW(),
+          UNIQUE(company_id, user_email, date)
+        )`);
+      }
+
       // Fix punch type CHECK constraint to include all types
       v2.push("ALTER TABLE punches DROP CONSTRAINT IF EXISTS punches_type_check");
       v2.push("ALTER TABLE punches ADD CONSTRAINT punches_type_check CHECK (type IN ('entrada', 'saida', 'saida_almoco', 'volta_almoco', 'ferias', 'falta', 'folga', 'atestado', 'justificativa_hora_extra', 'auto_lunch', 'lunch_offline'))");
@@ -95,27 +119,41 @@ app.get('/api/health', async (req, res) => {
 // AUTH
 // ============================
 
-// Verificar se email existe
+// Verificar se email existe (busca em todas as empresas)
 app.post('/api/auth/check-email', async (req, res) => {
   const { email } = req.body;
   if (!email) return res.status(400).json({ error: 'Email obrigatório' });
 
   const { rows } = await pool.query(
-    'SELECT id, name, email, role, company_id FROM users WHERE email = $1',
+    `SELECT u.id, u.name, u.email, u.role, u.company_id, c.name as company_name
+     FROM users u JOIN companies c ON u.company_id = c.id
+     WHERE u.email = $1`,
     [email.toLowerCase().trim()]
   );
-  if (rows.length > 0) {
-    return res.json({ exists: true, user: { id: rows[0].id, name: rows[0].name } });
+  if (rows.length === 1) {
+    return res.json({ exists: true, user: { id: rows[0].id, name: rows[0].name, companyName: rows[0].company_name } });
+  }
+  if (rows.length > 1) {
+    return res.json({
+      exists: true,
+      multiple: true,
+      companies: rows.map(r => ({ id: r.company_id, name: r.company_name, userId: r.id, userName: r.name }))
+    });
   }
   res.json({ exists: false });
 });
 
-// Login
+// Login (busca em todas as empresas, aceita company_id opcional para desambiguar)
 app.post('/api/auth/login', async (req, res) => {
-  const { email, password } = req.body;
+  const { email, password, company_id } = req.body;
   if (!email || !password) return res.status(400).json({ error: 'Email e senha obrigatórios' });
 
-  const { rows } = await pool.query('SELECT * FROM users WHERE email = $1', [email.toLowerCase().trim()]);
+  let sql = 'SELECT u.*, c.name as company_name FROM users u JOIN companies c ON u.company_id = c.id WHERE u.email = $1';
+  const vals = [email.toLowerCase().trim()];
+  if (company_id) { sql += ' AND u.company_id = $2'; vals.push(company_id); }
+  sql += ' LIMIT 1';
+
+  const { rows } = await pool.query(sql, vals);
   if (rows.length === 0) return res.status(401).json({ error: 'Usuário não encontrado' });
 
   const user = rows[0];
@@ -132,6 +170,7 @@ app.post('/api/auth/login', async (req, res) => {
       phone: user.phone,
       role: user.role,
       company_id: user.company_id,
+      company_name: user.company_name,
       city: user.city,
       work_schedule: user.work_schedule,
       auto_lunch: user.auto_lunch,
@@ -145,38 +184,56 @@ app.post('/api/auth/login', async (req, res) => {
   });
 });
 
-// Registro
-app.post('/api/auth/register', async (req, res) => {
-  const { email, name, phone, password, company_slug } = req.body;
-  if (!email || !name || !password) return res.status(400).json({ error: 'Campos obrigatórios: email, name, password' });
+// Registro de nova empresa (cria company + admin user)
+app.post('/api/auth/register-company', async (req, res) => {
+  const { company_name, admin_email, admin_name, admin_phone, password } = req.body;
+  if (!company_name || !admin_email || !admin_name || !password) {
+    return res.status(400).json({ error: 'Campos obrigatórios: company_name, admin_email, admin_name, password' });
+  }
 
-  const slug = company_slug || 'netcar';
-  const { rows: companies } = await pool.query('SELECT id, admin_email FROM companies WHERE slug = $1', [slug]);
-  if (companies.length === 0) return res.status(400).json({ error: 'Empresa não encontrada' });
+  const emailNorm = admin_email.toLowerCase().trim();
+  const slug = company_name.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/-+$/, '') + '-' + Date.now().toString(36);
 
-  const company = companies[0];
-  const emailNorm = email.toLowerCase().trim();
-  const role = emailNorm === company.admin_email ? 'admin' : 'tech';
+  const { rows: existingUser } = await pool.query('SELECT id FROM users WHERE email = $1', [emailNorm]);
+  if (existingUser.length > 0) return res.status(409).json({ error: 'Este e-mail já está cadastrado em outra empresa' });
 
-  const { rows: existing } = await pool.query(
-    'SELECT id FROM users WHERE company_id = $1 AND email = $2',
-    [company.id, emailNorm]
-  );
-  if (existing.length > 0) return res.status(409).json({ error: 'Email já cadastrado' });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
 
-  const hashed = await bcrypt.hash(password, 10);
-  const { rows } = await pool.query(
-    `INSERT INTO users (company_id, email, name, phone, password, role)
-     VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`,
-    [company.id, emailNorm, name.trim(), phone?.trim() || '', hashed, role]
-  );
+    const { rows: compRows } = await client.query(
+      'INSERT INTO companies (name, slug, admin_email) VALUES ($1, $2, $3) RETURNING *',
+      [company_name.trim(), slug, emailNorm]
+    );
+    const company = compRows[0];
 
-  const user = rows[0];
-  const token = generateToken(user);
-  res.status(201).json({
-    token,
-    user: { id: user.id, email: user.email, name: user.name, role: user.role, company_id: user.company_id }
-  });
+    const hashed = await bcrypt.hash(password, 10);
+    const { rows: userRows } = await client.query(
+      `INSERT INTO users (company_id, email, name, phone, password, role)
+       VALUES ($1, $2, $3, $4, $5, 'admin') RETURNING *`,
+      [company.id, emailNorm, admin_name.trim(), admin_phone?.trim() || '', hashed]
+    );
+
+    await client.query(
+      `INSERT INTO settings (company_id) VALUES ($1)`,
+      [company.id]
+    );
+
+    await client.query('COMMIT');
+
+    const user = userRows[0];
+    const token = generateToken(user);
+    res.status(201).json({
+      token,
+      user: { id: user.id, email: user.email, name: user.name, role: user.role, company_id: user.company_id, company_name: company.name }
+    });
+  } catch (err) {
+    await client.query('ROLLBACK');
+    console.error('Register company error:', err);
+    res.status(500).json({ error: 'Erro ao criar empresa' });
+  } finally {
+    client.release();
+  }
 });
 
 // ============================
@@ -464,14 +521,14 @@ app.get('/api/holidays', authMiddleware, async (req, res) => {
 });
 
 app.post('/api/holidays', authMiddleware, adminOnly, async (req, res) => {
-  const { date, name } = req.body;
+  const { date, name, cities } = req.body;
   if (!date || !name) return res.status(400).json({ error: 'Data e nome obrigatórios' });
 
   const { rows } = await pool.query(
-    'INSERT INTO holidays (company_id, date, name) VALUES ($1, $2, $3) ON CONFLICT (company_id, date) DO NOTHING RETURNING *',
-    [req.user.company_id, date, name]
+    'INSERT INTO holidays (company_id, date, name, cities) VALUES ($1, $2, $3, $4) ON CONFLICT (company_id, date) DO UPDATE SET name = $3, cities = $4 RETURNING *',
+    [req.user.company_id, date, name, JSON.stringify(cities || [])]
   );
-  res.status(201).json(rows[0] || { exists: true });
+  res.status(201).json(rows[0]);
 });
 
 app.post('/api/holidays/bulk', authMiddleware, adminOnly, async (req, res) => {
@@ -481,8 +538,8 @@ app.post('/api/holidays/bulk', authMiddleware, adminOnly, async (req, res) => {
   let count = 0;
   for (const h of holidays) {
     const { rowCount } = await pool.query(
-      'INSERT INTO holidays (company_id, date, name) VALUES ($1, $2, $3) ON CONFLICT (company_id, date) DO NOTHING',
-      [req.user.company_id, h.date, h.name]
+      'INSERT INTO holidays (company_id, date, name, cities) VALUES ($1, $2, $3, $4) ON CONFLICT (company_id, date) DO NOTHING',
+      [req.user.company_id, h.date, h.name, JSON.stringify(h.cities || [])]
     );
     count += rowCount;
   }
@@ -571,6 +628,44 @@ app.post('/api/compensations', authMiddleware, adminOnly, async (req, res) => {
 app.delete('/api/compensations/:id', authMiddleware, adminOnly, async (req, res) => {
   await pool.query('DELETE FROM compensations WHERE id = $1 AND company_id = $2', [req.params.id, req.user.company_id]);
   res.json({ ok: true });
+});
+
+// ============================
+// DAILY OBSERVATIONS
+// ============================
+
+app.get('/api/observations', authMiddleware, async (req, res) => {
+  const { user_email, date } = req.query;
+  let sql = 'SELECT * FROM daily_observations WHERE company_id = $1';
+  const vals = [req.user.company_id];
+  let idx = 2;
+  if (user_email) { sql += ` AND user_email = $${idx++}`; vals.push(user_email); }
+  if (date) { sql += ` AND date = $${idx++}`; vals.push(date); }
+  const { rows } = await pool.query(sql, vals);
+  res.json(rows);
+});
+
+app.put('/api/observations', authMiddleware, adminOnly, async (req, res) => {
+  const { user_email, date, observation } = req.body;
+  if (!user_email || !date) return res.status(400).json({ error: 'user_email e date obrigatórios' });
+
+  if (!observation || !observation.trim()) {
+    await pool.query(
+      'DELETE FROM daily_observations WHERE company_id = $1 AND user_email = $2 AND date = $3',
+      [req.user.company_id, user_email, date]
+    );
+    return res.json({ ok: true, deleted: true });
+  }
+
+  const { rows } = await pool.query(
+    `INSERT INTO daily_observations (company_id, user_email, date, observation, updated_by, updated_at)
+     VALUES ($1, $2, $3, $4, $5, NOW())
+     ON CONFLICT (company_id, user_email, date)
+     DO UPDATE SET observation = $4, updated_by = $5, updated_at = NOW()
+     RETURNING *`,
+    [req.user.company_id, user_email, date, observation.trim(), req.user.email]
+  );
+  res.json(rows[0]);
 });
 
 // ============================

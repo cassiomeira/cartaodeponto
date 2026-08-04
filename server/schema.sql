@@ -64,7 +64,20 @@ CREATE TABLE holidays (
   company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
   date DATE NOT NULL,
   name VARCHAR(255) NOT NULL,
+  cities JSONB DEFAULT '[]',
   UNIQUE(company_id, date)
+);
+
+-- Observacoes diarias por tecnico
+CREATE TABLE daily_observations (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  user_email VARCHAR(255) NOT NULL,
+  date DATE NOT NULL,
+  observation TEXT NOT NULL DEFAULT '',
+  updated_by VARCHAR(255),
+  updated_at TIMESTAMPTZ DEFAULT NOW(),
+  UNIQUE(company_id, user_email, date)
 );
 
 -- Configuracoes (notificacoes, etc)

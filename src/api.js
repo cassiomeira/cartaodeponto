@@ -68,14 +68,25 @@ export async function checkEmail(email) {
   return request('/api/auth/check-email', { method: 'POST', body: JSON.stringify({ email }) });
 }
 
-export async function login(email, password) {
-  const data = await request('/api/auth/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+export async function login(email, password, companyId) {
+  const body = { email, password };
+  if (companyId) body.company_id = companyId;
+  const data = await request('/api/auth/login', { method: 'POST', body: JSON.stringify(body) });
   setToken(data.token);
   return transformKeys(data.user);
 }
 
 export async function register({ email, name, phone, password }) {
   const data = await request('/api/auth/register', { method: 'POST', body: JSON.stringify({ email, name, phone, password }) });
+  setToken(data.token);
+  return transformKeys(data.user);
+}
+
+export async function registerCompany({ company_name, admin_email, admin_name, admin_phone, password }) {
+  const data = await request('/api/auth/register-company', {
+    method: 'POST',
+    body: JSON.stringify({ company_name, admin_email, admin_name, admin_phone, password })
+  });
   setToken(data.token);
   return transformKeys(data.user);
 }
@@ -142,8 +153,8 @@ export async function fetchHolidays() {
   }));
 }
 
-export async function addHoliday(date, name) {
-  return request('/api/holidays', { method: 'POST', body: JSON.stringify({ date, name }) });
+export async function addHoliday(date, name, cities) {
+  return request('/api/holidays', { method: 'POST', body: JSON.stringify({ date, name, cities: cities || [] }) });
 }
 
 export async function importHolidaysBulk(holidays) {
@@ -187,6 +198,22 @@ export async function addCompensation({ user_email, user_name, hours_ms, descrip
 
 export async function deleteCompensation(id) {
   return request(`/api/compensations/${id}`, { method: 'DELETE' });
+}
+
+// Daily observations
+export async function fetchObservations({ user_email, date } = {}) {
+  const params = new URLSearchParams();
+  if (user_email) params.set('user_email', user_email);
+  if (date) params.set('date', date);
+  const data = await request(`/api/observations?${params}`);
+  return transformKeys(data).map(o => ({
+    ...o,
+    date: o.date ? o.date.substring(0, 10) : o.date
+  }));
+}
+
+export async function saveObservation({ user_email, date, observation }) {
+  return request('/api/observations', { method: 'PUT', body: JSON.stringify({ user_email, date, observation }) });
 }
 
 // Overtime logs
