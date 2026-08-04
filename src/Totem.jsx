@@ -132,20 +132,18 @@ export default function Totem() {
     return () => unsub();
   }, []);
 
-  // Carregar modelos face-api
+  // Carregar modelos face-api (sequencial para não travar o browser)
   useEffect(() => {
     const loadModels = async () => {
       try {
         const MODEL_URL = '/models';
-        await Promise.all([
-          faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL),
-          faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
-          faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL),
-        ]);
+        await faceapi.nets.tinyFaceDetector.loadFromUri(MODEL_URL);
+        await faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL);
+        await faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL);
         setModelsLoaded(true);
       } catch (e) {
         console.error('Erro ao carregar modelos faciais:', e);
-        setStatusMsg('Erro ao carregar modelos de reconhecimento facial.');
+        setStatusMsg('Erro ao carregar modelos. Recarregue a página.');
       } finally {
         setLoadingModels(false);
       }
@@ -388,9 +386,25 @@ export default function Totem() {
     return (
       <div className="min-h-screen bg-gradient-to-br from-blue-900 via-blue-800 to-blue-950 flex items-center justify-center">
         <div className="text-center text-white">
-          <div className="animate-spin h-16 w-16 border-4 border-white border-t-transparent rounded-full mx-auto mb-6"></div>
-          <h2 className="text-2xl font-bold">Carregando Reconhecimento Facial...</h2>
-          <p className="text-blue-200 mt-2">Preparando modelos de IA</p>
+          {statusMsg ? (
+            <>
+              <div className="w-16 h-16 mx-auto mb-6 bg-red-500/30 rounded-full flex items-center justify-center border-2 border-red-400">
+                <svg xmlns="http://www.w3.org/2000/svg" className="w-10 h-10 text-red-400" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                  <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
+                </svg>
+              </div>
+              <h2 className="text-xl font-bold text-red-300 mb-4">{statusMsg}</h2>
+              <button onClick={() => window.location.reload()} className="bg-white/10 text-white font-bold px-8 py-3 rounded-xl hover:bg-white/20 transition-all">
+                Recarregar Página
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="animate-spin h-16 w-16 border-4 border-white border-t-transparent rounded-full mx-auto mb-6"></div>
+              <h2 className="text-2xl font-bold">Carregando Reconhecimento Facial...</h2>
+              <p className="text-blue-200 mt-2">Preparando modelos de IA (primeira vez pode levar até 30s)</p>
+            </>
+          )}
         </div>
       </div>
     );
