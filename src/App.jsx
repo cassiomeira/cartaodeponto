@@ -75,6 +75,7 @@ import L from 'leaflet';
 import { Capacitor } from '@capacitor/core';
 import { BackgroundGeolocation } from '@capgo/background-geolocation';
 import { PushNotifications } from '@capacitor/push-notifications';
+import * as faceapi from 'face-api.js';
 
 // Fix Leaflet marker icon issue
 import markerIcon2x from 'leaflet/dist/images/marker-icon-2x.png';
@@ -2250,6 +2251,105 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   const [newUser, setNewUser] = useState({ name: '', email: '', password: '', phone: '', role: 'tech' });
   const [isAddingUser, setIsAddingUser] = useState(false);
 
+  // Cadastro facial
+  const [showFaceModal, setShowFaceModal] = useState(false);
+  const [faceTarget, setFaceTarget] = useState(null);
+  const [faceModelsLoaded, setFaceModelsLoaded] = useState(false);
+  const [faceStatus, setFaceStatus] = useState('');
+  const [faceCapturing, setFaceCapturing] = useState(false);
+  const faceVideoRef = useRef(null);
+  const faceStreamRef = useRef(null);
+
+  const loadFaceModels = async () => {
+    if (faceModelsLoaded) return true;
+    try {
+      await Promise.all([
+        faceapi.nets.tinyFaceDetector.loadFromUri('/models'),
+        faceapi.nets.faceLandmark68Net.loadFromUri('/models'),
+        faceapi.nets.faceRecognitionNet.loadFromUri('/models'),
+      ]);
+      setFaceModelsLoaded(true);
+      return true;
+    } catch (e) {
+      console.error('Erro ao carregar modelos faciais:', e);
+      setFaceStatus('Erro ao carregar modelos de IA.');
+      return false;
+    }
+  };
+
+  const openFaceModal = async (user) => {
+    setFaceTarget(user);
+    setFaceStatus('Carregando modelos de IA...');
+    setFaceCapturing(false);
+    setShowFaceModal(true);
+
+    const ok = await loadFaceModels();
+    if (!ok) return;
+
+    setFaceStatus('Iniciando câmera...');
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: 640, height: 480, facingMode: 'user' }
+      });
+      faceStreamRef.current = stream;
+      if (faceVideoRef.current) {
+        faceVideoRef.current.srcObject = stream;
+      }
+      setFaceStatus('Posicione o rosto do técnico e clique em Capturar.');
+    } catch (e) {
+      setFaceStatus('Erro ao acessar câmera. Verifique permissões.');
+    }
+  };
+
+  const closeFaceModal = () => {
+    if (faceStreamRef.current) {
+      faceStreamRef.current.getTracks().forEach(t => t.stop());
+      faceStreamRef.current = null;
+    }
+    setShowFaceModal(false);
+    setFaceTarget(null);
+    setFaceStatus('');
+    setFaceCapturing(false);
+  };
+
+  const captureFace = async () => {
+    const video = faceVideoRef.current;
+    if (!video || video.readyState < 2) {
+      setFaceStatus('Câmera não está pronta. Aguarde.');
+      return;
+    }
+
+    setFaceCapturing(true);
+    setFaceStatus('Detectando rosto...');
+
+    try {
+      const detection = await faceapi
+        .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ scoreThreshold: 0.5 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+
+      if (!detection) {
+        setFaceStatus('Nenhum rosto detectado. Tente novamente.');
+        setFaceCapturing(false);
+        return;
+      }
+
+      setFaceStatus('Salvando descritor facial...');
+      const descriptorArray = Array.from(detection.descriptor);
+
+      await updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'users', faceTarget.id), {
+        faceDescriptor: descriptorArray
+      });
+
+      setFaceStatus('Rosto cadastrado com sucesso!');
+      setTimeout(() => closeFaceModal(), 2000);
+    } catch (e) {
+      console.error('Erro ao capturar rosto:', e);
+      setFaceStatus('Erro: ' + e.message);
+      setFaceCapturing(false);
+    }
+  };
+
   const handleAddUser = async () => {
     if (!newUser.name || !newUser.email || !newUser.password) return alert("Preencha nome, email e senha.");
     setIsAddingUser(true);
@@ -3960,6 +4060,13 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                         <td className="px-6 py-4 text-right">
                           <div className="flex items-center justify-end gap-2">
                             <button
+                              onClick={() => openFaceModal(user)}
+                              className={`p-2 rounded-lg transition-colors ${user.faceDescriptor ? 'text-green-600 hover:bg-green-50' : 'text-slate-400 hover:text-indigo-600 hover:bg-indigo-50'}`}
+                              title={user.faceDescriptor ? 'Rosto Cadastrado (Clique para atualizar)' : 'Cadastrar Rosto'}
+                            >
+                              <UserCircle size={18} />
+                            </button>
+                            <button
                               onClick={() => openPasswordModal(user)}
                               className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 rounded-lg transition-colors"
                               title="Trocar Senha"
@@ -4490,6 +4597,59 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
             </div>
           )
         }
+
+        {/* Modal Cadastro Facial */}
+        {showFaceModal && faceTarget && (
+          <div className="fixed inset-0 bg-black/60 flex items-center justify-center z-[2000] p-4 backdrop-blur-sm">
+            <div className="bg-white rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden animate-in fade-in zoom-in-95 duration-200">
+              <div className="bg-gradient-to-r from-blue-600 to-blue-800 p-6 flex justify-between items-center text-white">
+                <div>
+                  <h3 className="font-bold text-xl flex items-center gap-2"><UserCircle size={24} /> Cadastro Facial</h3>
+                  <p className="text-blue-100 text-sm mt-1">Registrar rosto de <strong>{faceTarget.name}</strong></p>
+                </div>
+                <button onClick={closeFaceModal} className="hover:bg-white/20 p-2 rounded-lg transition-colors"><X size={24} /></button>
+              </div>
+
+              <div className="p-6 space-y-4">
+                <div className="relative mx-auto w-full aspect-[4/3] rounded-xl overflow-hidden bg-black border-2 border-slate-200">
+                  <video
+                    ref={faceVideoRef}
+                    autoPlay
+                    muted
+                    playsInline
+                    className="w-full h-full object-cover"
+                    style={{ transform: 'scaleX(-1)' }}
+                  />
+                  {faceTarget.faceDescriptor && (
+                    <div className="absolute top-2 right-2 bg-green-500 text-white text-xs px-2 py-1 rounded-full font-bold">
+                      Rosto já cadastrado
+                    </div>
+                  )}
+                </div>
+
+                <div className={`text-center text-sm font-medium py-2 px-4 rounded-lg ${faceStatus.includes('sucesso') ? 'bg-green-50 text-green-700' : faceStatus.includes('Erro') || faceStatus.includes('Nenhum') ? 'bg-red-50 text-red-700' : 'bg-blue-50 text-blue-700'}`}>
+                  {faceStatus || 'Aguardando...'}
+                </div>
+
+                <div className="flex gap-3">
+                  <button
+                    onClick={closeFaceModal}
+                    className="flex-1 py-3 bg-slate-100 text-slate-700 font-bold rounded-xl hover:bg-slate-200 transition-colors"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    onClick={captureFace}
+                    disabled={faceCapturing}
+                    className="flex-1 py-3 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 shadow-xl shadow-blue-600/20 transition-all flex items-center justify-center gap-2 active:scale-95 disabled:opacity-70 disabled:cursor-not-allowed"
+                  >
+                    {faceCapturing ? <span className="animate-spin h-5 w-5 border-2 border-white border-t-transparent rounded-full" /> : <><Check size={20} /> Capturar Rosto</>}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Modal de Alteração de Credenciais (Senha e Email) */}
         {
