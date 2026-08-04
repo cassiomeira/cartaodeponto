@@ -1,0 +1,10 @@
+node_modules
+dist
+android
+ios
+.git
+.claude
+*.apk
+*.pdf
+scripts
+Netcar_Ponto.apk
