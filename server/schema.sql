@@ -119,5 +119,18 @@ CREATE TABLE compensations (
 
 CREATE INDEX idx_compensations_email ON compensations(user_email);
 
+-- Push subscriptions (Web Push)
+CREATE TABLE push_subscriptions (
+  id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+  user_email VARCHAR(255) NOT NULL,
+  endpoint TEXT NOT NULL UNIQUE,
+  keys_p256dh TEXT NOT NULL,
+  keys_auth TEXT NOT NULL,
+  created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE INDEX idx_push_subs_email ON push_subscriptions(user_email);
+
 -- Empresa padrao Netcar
 INSERT INTO companies (name, slug, admin_email) VALUES ('Netcar Telecom', 'netcar', 'cassiomeiraelis@gmail.com');

@@ -4640,11 +4640,12 @@ export default function App() {
 
   const [notificationsBlocked, setNotificationsBlocked] = useState(false);
 
-  // Notificações push (FCM removido - será reimplementado com web push próprio)
   useEffect(() => {
     if (!currentUserData) return;
-    // Por enquanto, notificações desabilitadas no Coolify
     setNotificationsBlocked(false);
+    if (window.location.protocol === 'https:') {
+      api.registerServiceWorkerAndSubscribe().catch(() => {});
+    }
   }, [currentUserData]);
 
   const handleLogin = async (data) => {

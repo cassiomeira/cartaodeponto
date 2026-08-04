@@ -220,3 +220,46 @@ export async function saveObservation({ user_email, date, observation }) {
 export async function createOvertimeLog(data) {
   return request('/api/overtime-logs', { method: 'POST', body: JSON.stringify(data) });
 }
+
+// Push notifications
+export async function getVapidKey() {
+  const data = await request('/api/push/vapid-key');
+  return data.publicKey;
+}
+
+export async function subscribePush(subscription) {
+  return request('/api/push/subscribe', { method: 'POST', body: JSON.stringify({ subscription }) });
+}
+
+export async function unsubscribePush(endpoint) {
+  return request('/api/push/unsubscribe', { method: 'POST', body: JSON.stringify({ endpoint }) });
+}
+
+export async function registerServiceWorkerAndSubscribe() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return null;
+  try {
+    const reg = await navigator.serviceWorker.register('/sw.js');
+    const permission = await Notification.requestPermission();
+    if (permission !== 'granted') return null;
+
+    const vapidKey = await getVapidKey();
+    const sub = await reg.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(vapidKey)
+    });
+    await subscribePush(sub.toJSON());
+    return sub;
+  } catch (err) {
+    console.warn('Push registration failed:', err);
+    return null;
+  }
+}
+
+function urlBase64ToUint8Array(base64String) {
+  const padding = '='.repeat((4 - base64String.length % 4) % 4);
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+  const raw = atob(base64);
+  const arr = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+  return arr;
+}

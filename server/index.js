@@ -4,8 +4,13 @@ import bcrypt from 'bcryptjs';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import webpush from 'web-push';
 import pool from './db.js';
 import { generateToken, authMiddleware, adminOnly } from './auth.js';
+
+const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || 'BENNaKnWIDKiJ4VJzphuY4kAfh71Ps8F-ov4TOHj3GgZ_oDGPHsutqDPS_8uReXLRUhe_oMJNhklJUXrDlToMeQ';
+const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY || 'pV93gE52O1A1sgHoXZ2hFFGVb9sPT9ouKbk-X5miswM';
+webpush.setVapidDetails('mailto:cassiomeiraelis@gmail.com', VAPID_PUBLIC, VAPID_PRIVATE);
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -87,6 +92,23 @@ async function autoMigrate() {
       // Fix punch type CHECK constraint to include all types
       v2.push("ALTER TABLE punches DROP CONSTRAINT IF EXISTS punches_type_check");
       v2.push("ALTER TABLE punches ADD CONSTRAINT punches_type_check CHECK (type IN ('entrada', 'saida', 'saida_almoco', 'volta_almoco', 'ferias', 'falta', 'folga', 'atestado', 'justificativa_hora_extra', 'auto_lunch', 'lunch_offline'))");
+
+      // Create push_subscriptions table if missing
+      const { rows: pushTable } = await pool.query(
+        "SELECT EXISTS (SELECT FROM information_schema.tables WHERE table_name = 'push_subscriptions')"
+      );
+      if (!pushTable[0].exists) {
+        v2.push(`CREATE TABLE push_subscriptions (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          company_id UUID NOT NULL REFERENCES companies(id) ON DELETE CASCADE,
+          user_email VARCHAR(255) NOT NULL,
+          endpoint TEXT NOT NULL UNIQUE,
+          keys_p256dh TEXT NOT NULL,
+          keys_auth TEXT NOT NULL,
+          created_at TIMESTAMPTZ DEFAULT NOW()
+        )`);
+        v2.push("CREATE INDEX idx_push_subs_email ON push_subscriptions(user_email)");
+      }
 
       if (v2.length > 0) {
         console.log(`Running ${v2.length} v2 migrations...`);
@@ -681,6 +703,180 @@ app.post('/api/overtime-logs', authMiddleware, async (req, res) => {
   );
   res.status(201).json(rows[0]);
 });
+
+// ============================
+// PUSH NOTIFICATIONS
+// ============================
+
+app.get('/api/push/vapid-key', (req, res) => {
+  res.json({ publicKey: VAPID_PUBLIC });
+});
+
+app.post('/api/push/subscribe', authMiddleware, async (req, res) => {
+  const { subscription } = req.body;
+  if (!subscription?.endpoint || !subscription?.keys) {
+    return res.status(400).json({ error: 'Subscription inválida' });
+  }
+  await pool.query(
+    `INSERT INTO push_subscriptions (company_id, user_email, endpoint, keys_p256dh, keys_auth)
+     VALUES ($1, $2, $3, $4, $5)
+     ON CONFLICT (endpoint) DO UPDATE SET
+       keys_p256dh = EXCLUDED.keys_p256dh,
+       keys_auth = EXCLUDED.keys_auth,
+       user_email = EXCLUDED.user_email`,
+    [req.user.company_id, req.user.email, subscription.endpoint, subscription.keys.p256dh, subscription.keys.auth]
+  );
+  res.json({ ok: true });
+});
+
+app.post('/api/push/unsubscribe', authMiddleware, async (req, res) => {
+  const { endpoint } = req.body;
+  if (endpoint) {
+    await pool.query('DELETE FROM push_subscriptions WHERE endpoint = $1', [endpoint]);
+  }
+  res.json({ ok: true });
+});
+
+async function sendPushToUser(email, payload) {
+  const { rows: subs } = await pool.query(
+    'SELECT * FROM push_subscriptions WHERE user_email = $1',
+    [email]
+  );
+  for (const sub of subs) {
+    const pushSub = {
+      endpoint: sub.endpoint,
+      keys: { p256dh: sub.keys_p256dh, auth: sub.keys_auth }
+    };
+    try {
+      await webpush.sendNotification(pushSub, JSON.stringify(payload));
+    } catch (err) {
+      if (err.statusCode === 410 || err.statusCode === 404) {
+        await pool.query('DELETE FROM push_subscriptions WHERE id = $1', [sub.id]);
+      }
+    }
+  }
+}
+
+async function sendPushToAdmins(companyId, payload) {
+  const { rows: admins } = await pool.query(
+    "SELECT email FROM users WHERE company_id = $1 AND role = 'admin'",
+    [companyId]
+  );
+  for (const admin of admins) {
+    await sendPushToUser(admin.email, payload);
+  }
+}
+
+// ============================
+// SCHEDULE CHECKER (cron every 10 min)
+// ============================
+
+function parseTime(str) {
+  if (!str) return null;
+  const [h, m] = str.split(':').map(Number);
+  return h * 60 + m;
+}
+
+function getDayKey(date) {
+  return ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab'][date.getDay()];
+}
+
+async function checkSchedules() {
+  try {
+    const { rows: companies } = await pool.query('SELECT * FROM companies');
+    for (const company of companies) {
+      const { rows: settings } = await pool.query('SELECT * FROM settings WHERE company_id = $1', [company.id]);
+      const cfg = settings[0] || { delay_window: 60, overtime_window: 120 };
+      const delayWindow = cfg.delay_window || 60;
+      const overtimeWindow = cfg.overtime_window || 120;
+
+      const { rows: users } = await pool.query(
+        "SELECT * FROM users WHERE company_id = $1 AND role = 'tech'",
+        [company.id]
+      );
+
+      const now = new Date();
+      const nowMinutes = now.getHours() * 60 + now.getMinutes();
+      const todayStr = now.toISOString().substring(0, 10);
+      const dayKey = getDayKey(now);
+
+      const { rows: holidays } = await pool.query(
+        'SELECT * FROM holidays WHERE company_id = $1 AND date = $2',
+        [company.id, todayStr]
+      );
+
+      for (const user of users) {
+        const schedule = user.work_schedule || {};
+        const daySchedule = schedule[dayKey];
+        if (!daySchedule?.entrada) continue;
+
+        const userCity = user.city;
+        const isHoliday = holidays.some(h => {
+          if (!h.cities || h.cities.length === 0) return true;
+          if (!userCity) return false;
+          return h.cities.includes(userCity);
+        });
+        if (isHoliday) continue;
+
+        const entradaMin = parseTime(daySchedule.entrada);
+        const saidaMin = parseTime(daySchedule.saida);
+        if (entradaMin === null) continue;
+
+        const { rows: todayPunches } = await pool.query(
+          `SELECT * FROM punches WHERE company_id = $1 AND user_email = $2
+           AND timestamp >= $3::date AND timestamp < ($3::date + interval '1 day')
+           ORDER BY timestamp`,
+          [company.id, user.email, todayStr]
+        );
+
+        const specialTypes = ['ferias', 'falta', 'folga', 'atestado'];
+        if (todayPunches.some(p => specialTypes.includes(p.type))) continue;
+
+        const hasEntrada = todayPunches.some(p => p.type === 'entrada');
+        const hasSaida = todayPunches.some(p => p.type === 'saida');
+
+        // Check delay: past scheduled entry + tolerance, no entrada punch
+        if (!hasEntrada && entradaMin !== null) {
+          const lateBy = nowMinutes - entradaMin;
+          if (lateBy >= delayWindow && lateBy < delayWindow + 10) {
+            await sendPushToAdmins(company.id, {
+              title: 'Atraso detectado',
+              body: `${user.name} não registrou entrada (previsto ${daySchedule.entrada})`,
+              tag: `delay-${user.email}-${todayStr}`
+            });
+            await sendPushToUser(user.email, {
+              title: 'Lembrete de ponto',
+              body: `Você ainda não registrou entrada hoje (previsto ${daySchedule.entrada})`,
+              tag: `delay-self-${todayStr}`
+            });
+          }
+        }
+
+        // Check overtime: past scheduled exit + tolerance, no saida punch
+        if (hasEntrada && !hasSaida && saidaMin !== null) {
+          const overBy = nowMinutes - saidaMin;
+          if (overBy >= overtimeWindow && overBy < overtimeWindow + 10) {
+            await sendPushToAdmins(company.id, {
+              title: 'Hora extra detectada',
+              body: `${user.name} ainda não registrou saída (previsto ${daySchedule.saida})`,
+              tag: `overtime-${user.email}-${todayStr}`
+            });
+            await sendPushToUser(user.email, {
+              title: 'Lembrete de ponto',
+              body: `Você ainda não registrou saída (previsto ${daySchedule.saida})`,
+              tag: `overtime-self-${todayStr}`
+            });
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.error('Schedule check error:', err.message);
+  }
+}
+
+setInterval(checkSchedules, 10 * 60 * 1000);
+setTimeout(checkSchedules, 30 * 1000);
 
 // ============================
 // ERROR HANDLER
