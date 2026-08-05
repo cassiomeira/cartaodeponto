@@ -1,5 +1,9 @@
 {
   "appId": "com.pontodigital.app",
   "appName": "Netcar Ponto",
-  "webDir": "dist"
+  "webDir": "dist",
+  "server": {
+    "url": "https://ponto.netcartelecom.com.br",
+    "cleartext": false
+  }
 }

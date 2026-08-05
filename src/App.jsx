@@ -1160,9 +1160,8 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const openTechModal = (user) => {
     setSelectedTech(user);
-    // Carrega escala existente ou usa padrão
     const existingSchedule = user.workSchedule || user.schedule;
-    if (existingSchedule) {
+    if (existingSchedule && Object.keys(existingSchedule).length > 0 && existingSchedule.monday) {
       setTechSchedule(existingSchedule);
     } else {
       // Reset para padrão
@@ -3939,7 +3938,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                     </div>
                     {['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'].map((day) => {
                       const dayLabels = { monday: 'Segunda', tuesday: 'Terça', wednesday: 'Quarta', thursday: 'Quinta', friday: 'Sexta', saturday: 'Sábado', sunday: 'Domingo' };
-                      const config = techSchedule[day];
+                      const config = techSchedule[day] || { active: false, start: '', end: '', lunchMinutes: 0 };
 
                       return (
                         <div key={day} className={`p-4 rounded-lg border ${config.active ? 'border-indigo-100 bg-indigo-50/30' : 'border-slate-100 bg-slate-50 opacity-70'}`}>

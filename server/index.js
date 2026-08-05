@@ -778,7 +778,7 @@ function parseTime(str) {
 }
 
 function getDayKey(date) {
-  return ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab'][date.getDay()];
+  return ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][date.getDay()];
 }
 
 async function checkSchedules() {
@@ -808,7 +808,10 @@ async function checkSchedules() {
       for (const user of users) {
         const schedule = user.work_schedule || {};
         const daySchedule = schedule[dayKey];
-        if (!daySchedule?.entrada) continue;
+        if (!daySchedule?.active) continue;
+        const schedStart = daySchedule.start || daySchedule.entrada;
+        const schedEnd = daySchedule.end || daySchedule.saida;
+        if (!schedStart) continue;
 
         const userCity = user.city;
         const isHoliday = holidays.some(h => {
@@ -818,8 +821,8 @@ async function checkSchedules() {
         });
         if (isHoliday) continue;
 
-        const entradaMin = parseTime(daySchedule.entrada);
-        const saidaMin = parseTime(daySchedule.saida);
+        const entradaMin = parseTime(schedStart);
+        const saidaMin = parseTime(schedEnd);
         if (entradaMin === null) continue;
 
         const { rows: todayPunches } = await pool.query(
@@ -841,12 +844,12 @@ async function checkSchedules() {
           if (lateBy >= delayWindow && lateBy < delayWindow + 10) {
             await sendPushToAdmins(company.id, {
               title: 'Atraso detectado',
-              body: `${user.name} não registrou entrada (previsto ${daySchedule.entrada})`,
+              body: `${user.name} não registrou entrada (previsto ${schedStart})`,
               tag: `delay-${user.email}-${todayStr}`
             });
             await sendPushToUser(user.email, {
               title: 'Lembrete de ponto',
-              body: `Você ainda não registrou entrada hoje (previsto ${daySchedule.entrada})`,
+              body: `Você ainda não registrou entrada hoje (previsto ${schedStart})`,
               tag: `delay-self-${todayStr}`
             });
           }
@@ -858,12 +861,12 @@ async function checkSchedules() {
           if (overBy >= overtimeWindow && overBy < overtimeWindow + 10) {
             await sendPushToAdmins(company.id, {
               title: 'Hora extra detectada',
-              body: `${user.name} ainda não registrou saída (previsto ${daySchedule.saida})`,
+              body: `${user.name} ainda não registrou saída (previsto ${schedEnd})`,
               tag: `overtime-${user.email}-${todayStr}`
             });
             await sendPushToUser(user.email, {
               title: 'Lembrete de ponto',
-              body: `Você ainda não registrou saída (previsto ${daySchedule.saida})`,
+              body: `Você ainda não registrou saída (previsto ${schedEnd})`,
               tag: `overtime-self-${todayStr}`
             });
           }
