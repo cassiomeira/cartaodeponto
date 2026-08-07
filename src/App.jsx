@@ -37,7 +37,8 @@ import {
   FileDown,
   BellOff,
   DollarSign,
-  Plus
+  Plus,
+  ScanFace
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -270,6 +271,18 @@ const LoginScreen = ({ onLogin }) => {
             <button type="button" onClick={() => { setStep('register_company'); setError(''); }} className="w-full text-sm text-blue-600 hover:text-blue-800 mt-3 font-medium">
               Sou uma nova empresa e quero me cadastrar
             </button>
+
+            <div className="mt-6 pt-5 border-t border-slate-200">
+              <button
+                type="button"
+                onClick={() => { window.location.href = '/totem.html'; }}
+                className="w-full bg-gradient-to-r from-blue-900 to-indigo-900 hover:from-blue-800 hover:to-indigo-800 text-white font-bold py-4 rounded-xl transition-all shadow-lg flex items-center justify-center gap-3"
+              >
+                <ScanFace size={24} />
+                Totem Facial (Ponto por Reconhecimento)
+              </button>
+              <p className="text-xs text-slate-400 text-center mt-2">Modo quiosque para registro de ponto por reconhecimento facial</p>
+            </div>
           </form>
         )}
 

@@ -240,7 +240,10 @@ export default function Totem() {
     if (!video || !scanningRef.current) return;
 
     let attempts = 0;
-    const maxAttempts = 30; // ~6s de tentativas
+    const maxAttempts = 50; // ~15s de tentativas
+    let stableCount = 0;
+    const requiredStable = 3; // precisa de 3 detecções consecutivas estáveis
+    let lastDescriptor = null;
 
     const detect = async () => {
       if (!scanningRef.current || !video || video.readyState < 2) return;
@@ -248,14 +251,38 @@ export default function Totem() {
       attempts++;
 
       const detection = await faceapi
-        .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ scoreThreshold: 0.5 }))
+        .detectSingleFace(video, new faceapi.TinyFaceDetectorOptions({ scoreThreshold: 0.6 }))
         .withFaceLandmarks()
         .withFaceDescriptor();
 
       if (detection) {
-        scanningRef.current = false;
-        await matchFace(detection.descriptor);
-        return;
+        if (lastDescriptor) {
+          const distance = faceapi.euclideanDistance(lastDescriptor, detection.descriptor);
+          if (distance < 0.35) {
+            stableCount++;
+            setStatusMsg(`Analisando rosto... (${stableCount}/${requiredStable})`);
+          } else {
+            stableCount = 1;
+            setStatusMsg('Mantenha o rosto parado...');
+          }
+        } else {
+          stableCount = 1;
+          setStatusMsg('Rosto detectado, mantenha a posição...');
+        }
+        lastDescriptor = Array.from(detection.descriptor);
+
+        if (stableCount >= requiredStable) {
+          scanningRef.current = false;
+          setStatusMsg('Rosto capturado! Identificando...');
+          await matchFace(detection.descriptor);
+          return;
+        }
+      } else {
+        stableCount = 0;
+        lastDescriptor = null;
+        if (attempts > 5) {
+          setStatusMsg('Posicione seu rosto na câmera...');
+        }
       }
 
       if (attempts >= maxAttempts) {
@@ -268,7 +295,7 @@ export default function Totem() {
       }
 
       if (scanningRef.current) {
-        setTimeout(detect, 200);
+        setTimeout(detect, 300);
       }
     };
 
@@ -301,7 +328,7 @@ export default function Totem() {
       return;
     }
 
-    const matcher = new faceapi.FaceMatcher(labeledDescriptors, 0.5);
+    const matcher = new faceapi.FaceMatcher(labeledDescriptors, 0.55);
     const match = matcher.findBestMatch(descriptor);
 
     if (match.label === 'unknown') {
