@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import * as api from './api.js';
+import { FIXED_LUNCH_TYPES, dayMinutes, dayScheduleFor, localDateStr, scheduleIssues, weeklyLimitHours, weeklyMinutes } from '../server/schedule.js';
 import {
   MapPin,
   Clock,
@@ -91,6 +92,10 @@ const formatDuration = (ms) => {
   const minutes = Math.floor((absMs % 3600000) / 60000);
   return `${isNegative ? '-' : ''}${hours}h ${minutes}m`;
 };
+
+const fixedLunchMs = (punch) => (punch.durationMinutes || 60) * 60000;
+
+const fixedLunchLabel = (punch) => `${formatDuration(fixedLunchMs(punch))} (${punch.type === 'auto_lunch' ? 'Auto' : 'Fixo'})`;
 
 const calculateDistance = (lat1, lng1, lat2, lng2) => {
   const R = 6371e3; // Raio da Terra em metros
@@ -665,11 +670,9 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
     }
 
     // VERIFICAÇÃO DE HORA EXTRA (apenas para saída)
-    const userSchedule = currentUserData?.workSchedule || currentUserData?.schedule;
-    if (type === 'saida' && userSchedule) {
+    if (type === 'saida') {
       const now = new Date();
-      const dayOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][now.getDay()];
-      const todaySchedule = userSchedule[dayOfWeek];
+      const todaySchedule = dayScheduleFor(currentUserData, now);
 
       if (todaySchedule && todaySchedule.active && todaySchedule.end) {
         const [scheduleHour, scheduleMinute] = todaySchedule.end.split(':').map(Number);
@@ -883,7 +886,7 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
           </div>
           <div className="text-right">
             <p className="text-xs text-blue-200 uppercase tracking-wider">Último Reg.</p>
-            <p className="font-bold text-xl">{lastPunch ? formatTime(lastPunch.timestamp?.toDate()) : '--:--'}</p>
+            <p className="font-bold text-xl">{lastPunch ? formatTime(getDateFromTimestamp(lastPunch.timestamp)) : '--:--'}</p>
           </div>
         </div>
       </header>
@@ -949,7 +952,8 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
                       {todayPunches.some(p => p.type === 'auto_lunch') ? 'Almoço Automático Aplicado' : 'Almoço Offline Registrado'}
                     </p>
                     <p className="text-sm text-gray-600">
-                      {todayPunches.some(p => p.type === 'auto_lunch') ? 'Dedução automática por horário limite.' : 'Duração contabilizada: 1h fixa'}
+                      {todayPunches.some(p => p.type === 'auto_lunch') ? 'Dedução automática por horário limite: ' : 'Duração contabilizada: '}
+                      {formatDuration(fixedLunchMs(todayPunches.find(p => FIXED_LUNCH_TYPES.includes(p.type))))}
                     </p>
                   </div>
                 </div>
@@ -1003,7 +1007,7 @@ const TechnicianView = ({ user, currentUserData, onLogout }) => {
                 )}
               </div>
               <div className="text-right">
-                <p className="font-bold text-slate-700">{formatTime(punch.timestamp?.toDate())}</p>
+                <p className="font-bold text-slate-700">{formatTime(getDateFromTimestamp(punch.timestamp))}</p>
               </div>
             </div>
           ))}
@@ -1171,8 +1175,16 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const [techAutoLunch, setTechAutoLunch] = useState({ override: false, enabled: false, limitTime: '15:30', deductionMinutes: 60 });
 
+  const [scheduleFrom, setScheduleFrom] = useState('');
+  const [initialSchedule, setInitialSchedule] = useState('');
+
   const openTechModal = (user) => {
     setSelectedTech(user);
+    const today = localDateStr(new Date());
+    const latestFrom = user.scheduleHistory?.at(-1)?.from;
+    const from = latestFrom > today ? latestFrom : today;
+    setScheduleFrom(from);
+    setInitialSchedule(JSON.stringify([user.workSchedule, from]));
     const existingSchedule = user.workSchedule || user.schedule;
     if (existingSchedule && Object.keys(existingSchedule).length > 0 && existingSchedule.monday) {
       setTechSchedule(existingSchedule);
@@ -1201,11 +1213,20 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const saveTechSchedule = async () => {
     if (!selectedTech) return;
+    if (!scheduleFrom) { alert('Informe a partir de quando a escala vale.'); return; }
+    if (techAutoLunch.override && techAutoLunch.enabled && !(techAutoLunch.deductionMinutes > 0)) {
+      alert('Informe os minutos de dedução do almoço automático.');
+      return;
+    }
+    const scheduleChanged = JSON.stringify([techSchedule, scheduleFrom]) !== initialSchedule;
+    const issues = scheduleIssues(techSchedule, scheduleFrom);
+    if (scheduleChanged && issues.length > 0 && !confirm(`Atenção:\n\n${issues.join('\n')}\n\nSalvar assim mesmo?`)) return;
     try {
       await api.updateUser(selectedTech.id, {
-        work_schedule: techSchedule,
+        ...(scheduleChanged && { work_schedule: techSchedule, schedule_from: scheduleFrom }),
         auto_lunch: techAutoLunch
       });
+      loadUsers();
       alert('Escala e configurações atualizadas com sucesso!');
       setShowTechModal(false);
     } catch (error) {
@@ -1362,6 +1383,10 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   }, []);
 
   const saveNotificationSettings = async () => {
+    if (autoLunchEnabled && !(autoLunchMinutes > 0)) {
+      alert('Informe os minutos de dedução do almoço automático.');
+      return;
+    }
     try {
       await api.saveSettings({
         delay_window: delayWindow,
@@ -1919,15 +1944,9 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
             lastLunchStart = punch.dateObj;
           }
         } else if (punch.type === 'lunch_offline' || punch.type === 'auto_lunch') {
-          // Almoço offline ou automático, contabiliza duração customizada ou 1h fixa
-          const duration = punch.durationMinutes ? (punch.durationMinutes * 60000) : 3600000;
-          userStat.lunchDurationMs += duration;
-
-          // Se estava trabalhando, fecha o período de trabalho
-          if (lastWorkStart) {
-            userStat.totalWorkedMs += (punch.dateObj - lastWorkStart);
-            lastWorkStart = null;
-          }
+          // O técnico segue trabalhando: só desconta a duração do almoço
+          userStat.lunchDurationMs += fixedLunchMs(punch);
+          userStat.totalWorkedMs -= fixedLunchMs(punch);
           // Armazena o punch de almoço offline para exibir comentário
           userStat.offlineLunch = punch;
           // Não inicia lastLunchStart, pois é um almoço "fora do ponto"
@@ -1967,6 +1986,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
         }
       }
 
+      userStat.totalWorkedMs = Math.max(0, userStat.totalWorkedMs);
       return userStat;
     });
 
@@ -2265,8 +2285,8 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
   }, [compensations]);
 
   // Função auxiliar para obter horas esperadas
-  const getExpectedWorkHours = (dayOfWeek, user, date) => {
-    const dateStr = date.toISOString().split('T')[0];
+  const getExpectedWorkHours = (user, date) => {
+    const dateStr = localDateStr(date);
     const userCity = user?.city || user?.cidade;
     const isHoliday = holidays.some(h => {
       if (h.date !== dateStr) return false;
@@ -2283,7 +2303,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
     // Verifica se tem atestado neste dia (passado via argumento ou buscado nos punches)
     // Como essa função é usada dentro do loop de stats, podemos passar um flag ou verificar os punches do dia
-    // Mas aqui só recebemos (dayOfWeek, user, date).
+    // Mas aqui só recebemos (user, date).
     // Melhor abordagem: A lógica de "Atestado" zera o saldo no cálculo do dailyStats, não necessariamente aqui.
     // MAS, para o saldo ficar 0 (Trabalhado 0 - Esperado 0), precisamos que o esperado seja 0.
     // Vamos ajustar o dailyStats para setar expectedMs = 0 se tiver atestado.
@@ -2291,19 +2311,12 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
     // Mantemos a lógica padrão aqui.
     let expectedMs = 28800000; // 8 horas padrão (8 * 60 * 60 * 1000)
 
-    if (user && user.workSchedule && user.workSchedule[dayOfWeek]) {
-      const sched = user.workSchedule[dayOfWeek];
-      if (sched.active) {
-        const [sh, sm] = (sched.start || '08:00').split(':').map(Number);
-        const [eh, em] = (sched.end || '18:00').split(':').map(Number);
-        const lunchMins = sched.lunchMinutes || 0;
-        expectedMs = ((eh * 60 + em) - (sh * 60 + sm) - lunchMins) * 60000;
-      } else {
-        expectedMs = 0; // Folga
-      }
-    } else if (dayOfWeek === 'saturday') {
+    const sched = dayScheduleFor(user, date);
+    if (sched) {
+      expectedMs = dayMinutes(sched) * 60000;
+    } else if (date.getDay() === 6) {
       expectedMs = 14400000; // 4 horas padrão (08:00 às 12:00) para Sábado
-    } else if (dayOfWeek === 'sunday') {
+    } else if (date.getDay() === 0) {
       expectedMs = 0; // Domingo é folga padrão
     }
     return expectedMs;
@@ -2350,7 +2363,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
       const lunchOut = dayPunches.find(p => p.type === 'saida_almoco');
       const lunchBack = dayPunches.find(p => p.type === 'volta_almoco');
       const exit = dayPunches.findLast(p => p.type === 'saida');
-      const offlineLunch = dayPunches.find(p => p.type === 'lunch_offline');
+      const offlineLunch = dayPunches.find(p => FIXED_LUNCH_TYPES.includes(p.type));
       const atestado = dayPunches.find(p => p.type === 'atestado');
       const ferias = dayPunches.find(p => p.type === 'ferias');
       const folga = dayPunches.find(p => p.type === 'folga');
@@ -2366,14 +2379,14 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
         workedMs = 0;
         lunchMs = 0;
       } else if (offlineLunch) {
-        lunchMs = 3600000;
+        lunchMs = fixedLunchMs(offlineLunch);
         const isToday = currentDayDate.toDateString() === new Date().toDateString();
         if (entry && exit) {
-          const totalDuration = exit.timestamp.toDate() - entry.timestamp.toDate();
+          const totalDuration = getDateFromTimestamp(exit.timestamp) - getDateFromTimestamp(entry.timestamp);
           workedMs = totalDuration - lunchMs;
         } else if (entry && isToday) {
           // Jornada em aberto: só conta até agora se o dia for hoje
-          const totalDuration = new Date() - entry.timestamp.toDate();
+          const totalDuration = new Date() - getDateFromTimestamp(entry.timestamp);
           workedMs = Math.max(0, totalDuration - lunchMs);
         } else if (entry) {
           // Dia passado sem saída registrada: jornada incompleta, não inventa horas
@@ -2381,32 +2394,32 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
         }
       } else {
         if (lunchOut && lunchBack) {
-          lunchMs = lunchBack.timestamp.toDate() - lunchOut.timestamp.toDate();
+          lunchMs = getDateFromTimestamp(lunchBack.timestamp) - getDateFromTimestamp(lunchOut.timestamp);
         }
 
         const isToday = currentDayDate.toDateString() === new Date().toDateString();
 
         if (entry && lunchOut && lunchBack && exit) {
-          workedMs = (lunchOut.timestamp.toDate() - entry.timestamp.toDate()) + (exit.timestamp.toDate() - lunchBack.timestamp.toDate());
+          workedMs = (getDateFromTimestamp(lunchOut.timestamp) - getDateFromTimestamp(entry.timestamp)) + (getDateFromTimestamp(exit.timestamp) - getDateFromTimestamp(lunchBack.timestamp));
         } else if (entry && lunchOut && lunchBack) {
           // Voltou do almoço mas não bateu saída
-          workedMs = (lunchOut.timestamp.toDate() - entry.timestamp.toDate()) + (isToday ? (new Date() - lunchBack.timestamp.toDate()) : 0);
+          workedMs = (getDateFromTimestamp(lunchOut.timestamp) - getDateFromTimestamp(entry.timestamp)) + (isToday ? (new Date() - getDateFromTimestamp(lunchBack.timestamp)) : 0);
         } else if (entry && lunchOut) {
           // Saiu para o almoço e não voltou
-          workedMs = lunchOut.timestamp.toDate() - entry.timestamp.toDate();
+          workedMs = getDateFromTimestamp(lunchOut.timestamp) - getDateFromTimestamp(entry.timestamp);
         } else if (entry && exit) {
           // Jornada simples sem almoço (ex: sábado): entrada -> saída
-          workedMs = exit.timestamp.toDate() - entry.timestamp.toDate();
+          workedMs = getDateFromTimestamp(exit.timestamp) - getDateFromTimestamp(entry.timestamp);
         } else if (entry) {
           // Entrada em aberto: só conta até agora se o dia for hoje; dias passados ficam incompletos
-          workedMs = isToday ? (new Date() - entry.timestamp.toDate()) : 0;
+          workedMs = isToday ? (new Date() - getDateFromTimestamp(entry.timestamp)) : 0;
         }
       }
 
       if (workedMs < 0) workedMs = 0;
 
       const dayOfWeek = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][currentDayDate.getDay()];
-      let expectedMs = getExpectedWorkHours(dayOfWeek, userObj, currentDayDate);
+      let expectedMs = getExpectedWorkHours(userObj, currentDayDate);
 
       if (atestado || ferias || folga) expectedMs = 0;
 
@@ -2506,7 +2519,10 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
 
   const activeTechs = dailyStats.filter(s => s.status === 'Trabalhando').length;
   const onLunch = dailyStats.filter(s => s.status === 'Em Almoço').length;
-  const totalOvertime = dailyStats.filter(s => s.totalWorkedMs > 28800000).length;
+  const selectedDay = new Date(`${selectedDate}T00:00:00`);
+  const expectedMsOnSelectedDay = (email) =>
+    getExpectedWorkHours(allUsers.find(u => u.email === email), selectedDay);
+  const totalOvertime = dailyStats.filter(s => s.totalWorkedMs > expectedMsOnSelectedDay(s.email)).length;
 
   return (
     <div className="min-h-screen bg-slate-100 flex flex-col">
@@ -2642,13 +2658,17 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                       {dailyStats
                         .filter(stat => (stat.name || '').toLowerCase().includes(searchTerm.toLowerCase()))
                         .map((stat, idx) => {
-                          const hoursWorked = stat.totalWorkedMs / 3600000;
-                          const isOvertime = hoursWorked > 8;
-                          const lunchHours = stat.lunchDurationMs / 3600000;
-                          const lunchAlert = stat.lunchDurationMs > 0 && (lunchHours < 1 || lunchHours > 2);
-
                           // Encontra o objeto user original para pegar o ID e trackingEnabled
                           const userObj = allUsers.find(u => u.email === stat.email);
+                          const expectedMs = expectedMsOnSelectedDay(stat.email);
+                          const isOvertime = stat.totalWorkedMs > expectedMs;
+                          const workedPercent = expectedMs > 0 ? Math.min((stat.totalWorkedMs / expectedMs) * 100, 100) : (isOvertime ? 100 : 0);
+
+                          // Alerta se o almoço fugir mais de 10 min do previsto na escala do dia
+                          const plannedLunch = dayScheduleFor(userObj, selectedDay)?.lunchMinutes || 0;
+                          const lunchDiff = stat.lunchDurationMs / 60000 - plannedLunch;
+                          const lunchAlert = plannedLunch > 0 && stat.lunchDurationMs > 0 &&
+                            (lunchDiff > 10 || (lunchDiff < -10 && stat.status !== 'Em Almoço'));
                           const isTracking = userObj ? (userObj.trackingEnabled !== false) : true;
 
                           return (
@@ -2696,14 +2716,14 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                               <td className="px-6 py-4 text-center font-mono">
                                 {formatDuration(stat.totalWorkedMs)}
                                 <div className="w-20 h-1.5 bg-slate-200 rounded-full mt-1 mx-auto overflow-hidden">
-                                  <div className={`h-full rounded-full ${isOvertime ? 'bg-red-500' : 'bg-blue-500'}`} style={{ width: `${Math.min((hoursWorked / 8) * 100, 100)}%` }}></div>
+                                  <div className={`h-full rounded-full ${isOvertime ? 'bg-red-500' : 'bg-blue-500'}`} style={{ width: `${workedPercent}%` }}></div>
                                 </div>
                               </td>
                               <td className="px-6 py-4 text-center font-mono">
                                 <div className={`flex flex-col items-center justify-center gap-1 ${lunchAlert ? 'text-red-600 font-bold' : ''}`}>
                                   {stat.offlineLunch ? (
                                     <>
-                                      <span className="font-bold text-slate-600">1h (Fixo)</span>
+                                      <span className="font-bold text-slate-600">{fixedLunchLabel(stat.offlineLunch)}</span>
                                       {stat.offlineLunch.justification && (
                                         <span className="text-[10px] text-slate-500 max-w-[100px] truncate" title={stat.offlineLunch.justification}>
                                           {stat.offlineLunch.justification}
@@ -2719,7 +2739,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                                 </div>
                               </td>
                               <td className="px-6 py-4 text-center">
-                                {isOvertime ? <span className="text-red-600 font-bold text-xs bg-red-50 px-2 py-1 rounded border border-red-100">Sim ({formatDuration(stat.totalWorkedMs - 28800000)})</span> : <span className="text-slate-400">-</span>}
+                                {isOvertime ? <span className="text-red-600 font-bold text-xs bg-red-50 px-2 py-1 rounded border border-red-100">Sim ({formatDuration(stat.totalWorkedMs - expectedMs)})</span> : <span className="text-slate-400">-</span>}
                               </td>
                               <td className="px-6 py-4 text-right">
                                 {stat.punches.some(p => p.location) ? (
@@ -2834,7 +2854,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                         <span className="text-xs text-slate-500">{user.email}</span>
                         <br />
                         <span className="text-xs text-slate-400">
-                          Visto em: {user.lastSeen ? formatTime(user.lastSeen.toDate()) : 'Desconhecido'}
+                          Visto em: {user.lastSeen ? formatTime(getDateFromTimestamp(user.lastSeen)) : 'Desconhecido'}
                         </span>
                       </div>
                     </Popup>
@@ -2953,7 +2973,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                             else if (isFerias) { entry = "FÉRIAS"; lunchOut = ""; lunchBack = ""; exit = ""; }
                             else if (isFolga) { entry = "FOLGA"; lunchOut = ""; lunchBack = ""; exit = ""; }
                             else if (isFalta) { entry = "FALTA"; lunchOut = ""; lunchBack = ""; exit = ""; }
-                            else if (stat.offlineLunch) { lunchOut = "Offline"; lunchBack = "Offline"; lunchTime = "1h (Fixo)"; }
+                            else if (stat.offlineLunch) { lunchOut = "Offline"; lunchBack = "Offline"; lunchTime = fixedLunchLabel(stat.offlineLunch); }
 
                             const rowData = [date, dayOfWeek, entry, lunchOut, lunchBack, exit, lunchTime, workedTime, balance];
                             tableRows.push(rowData);
@@ -3094,7 +3114,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                         else if (isFerias) { entry = "FÉRIAS"; lunchOut = ""; lunchBack = ""; exit = ""; }
                         else if (isFolga) { entry = "FOLGA"; lunchOut = ""; lunchBack = ""; exit = ""; }
                         else if (isFalta) { entry = "FALTA"; lunchOut = ""; lunchBack = ""; exit = ""; }
-                        else if (stat.offlineLunch) { lunchOut = "Offline"; lunchBack = "Offline"; lunchTime = "1h (Fixo)"; }
+                        else if (stat.offlineLunch) { lunchOut = "Offline"; lunchBack = "Offline"; lunchTime = fixedLunchLabel(stat.offlineLunch); }
 
                         tableRows.push([date, dayOfWeek, entry, lunchOut, lunchBack, exit, lunchTime, workedTime, balance]);
                       });
@@ -3245,7 +3265,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                             <td className="px-4 py-3 text-center text-xs">
                               {stat.offlineLunch ? (
                                 <div className="flex flex-col items-center">
-                                  <span className="font-bold text-slate-600">1h (Fixo)</span>
+                                  <span className="font-bold text-slate-600">{fixedLunchLabel(stat.offlineLunch)}</span>
                                   {stat.offlineLunch.justification && (
                                     <span className="text-[10px] text-slate-500 max-w-[100px] truncate" title={stat.offlineLunch.justification}>
                                       {stat.offlineLunch.justification}
@@ -3650,14 +3670,13 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                       </div>
                       <div>
                         <label className="block text-sm font-medium text-slate-700 mb-1">Dedução (Minutos)</label>
-                        <select
-                          value={autoLunchMinutes}
+                        <input
+                          type="number"
+                          min="1"
+                          value={autoLunchMinutes || ''}
                           onChange={(e) => setAutoLunchMinutes(Number(e.target.value))}
                           className="w-full p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500"
-                        >
-                          <option value={60}>1 Hora (60 min)</option>
-                          <option value={120}>2 Horas (120 min)</option>
-                        </select>
+                        />
                         <p className="text-xs text-slate-500 mt-1">Tempo descontado da jornada.</p>
                       </div>
                     </div>
@@ -3935,19 +3954,42 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                               </div>
                               <div>
                                 <label className="block text-xs font-bold text-slate-500 mb-1">Dedução (Min)</label>
-                                <select
-                                  value={techAutoLunch.deductionMinutes}
+                                <input
+                                  type="number"
+                                  min="1"
+                                  value={techAutoLunch.deductionMinutes || ''}
                                   onChange={(e) => setTechAutoLunch(prev => ({ ...prev, deductionMinutes: Number(e.target.value) }))}
                                   className="w-full border border-slate-300 rounded px-2 py-1 text-sm bg-white"
-                                >
-                                  <option value={60}>60 min</option>
-                                  <option value={120}>120 min</option>
-                                </select>
+                                />
                               </div>
                             </div>
                           )}
                         </div>
                       )}
+                    </div>
+                    <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg">
+                      <div className="flex flex-wrap items-end justify-between gap-4">
+                        <div>
+                          <label htmlFor="scheduleFrom" className="block text-xs font-bold text-slate-500 mb-1">Vale a partir de</label>
+                          <input
+                            type="date"
+                            id="scheduleFrom"
+                            value={scheduleFrom}
+                            onChange={(e) => setScheduleFrom(e.target.value)}
+                            className="border border-slate-300 rounded px-2 py-1 text-sm bg-white"
+                          />
+                        </div>
+                        <div className="text-right">
+                          <p className="text-xs font-bold text-slate-500">Total semanal</p>
+                          <p className={`text-lg font-bold ${weeklyMinutes(techSchedule) > weeklyLimitHours(scheduleFrom) * 60 ? 'text-red-600' : 'text-green-700'}`}>
+                            {formatDuration(weeklyMinutes(techSchedule) * 60000)} / {weeklyLimitHours(scheduleFrom)}h
+                          </p>
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-500 mt-2">Os dias anteriores a essa data continuam calculados com a escala antiga.</p>
+                      {scheduleIssues(techSchedule, scheduleFrom).map(issue => (
+                        <p key={issue} className="text-sm font-medium text-red-600 flex items-center gap-2 mt-2"><AlertTriangle size={14} /> {issue}</p>
+                      ))}
                     </div>
                     {['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'].map((day) => {
                       const dayLabels = { monday: 'Segunda', tuesday: 'Terça', wednesday: 'Quarta', thursday: 'Quinta', friday: 'Sexta', saturday: 'Sábado', sunday: 'Domingo' };
@@ -4094,6 +4136,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                           <option value="volta_almoco">Volta Almoço</option>
                           <option value="saida">Saída</option>
                           <option value="lunch_offline">Almoço Offline</option>
+                          <option value="auto_lunch">Almoço Automático</option>
                           <option value="atestado">Atestado Médico</option>
                           <option value="folga">Folga</option>
                           <option value="falta">Falta (Ausência)</option>
@@ -4536,7 +4579,7 @@ const ManagerDashboard = ({ currentUserData, onLogout }) => {
                                     punch.type === 'saida' ? 'Saída' : punch.type}
                             </strong>
                             <span className="text-sm font-mono bg-slate-100 px-2 py-1 rounded block mb-2">
-                              {formatTime(punch.timestamp.toDate())}
+                              {formatTime(getDateFromTimestamp(punch.timestamp))}
                             </span>
                             {punch.justification && (
                               <p className="text-xs text-slate-500 italic border-t border-slate-200 pt-2 mt-2">

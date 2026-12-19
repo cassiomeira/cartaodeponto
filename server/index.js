@@ -7,6 +7,7 @@ import { dirname, join } from 'path';
 import webpush from 'web-push';
 import pool from './db.js';
 import { generateToken, authMiddleware, adminOnly } from './auth.js';
+import { FIXED_LUNCH_TYPES, addToHistory, dayScheduleFor, localDateStr, lunchMinutesFor, parseTime } from './schedule.js';
 
 const VAPID_PUBLIC = process.env.VAPID_PUBLIC_KEY || 'BENNaKnWIDKiJ4VJzphuY4kAfh71Ps8F-ov4TOHj3GgZ_oDGPHsutqDPS_8uReXLRUhe_oMJNhklJUXrDlToMeQ';
 const VAPID_PRIVATE = process.env.VAPID_PRIVATE_KEY || 'pV93gE52O1A1sgHoXZ2hFFGVb9sPT9ouKbk-X5miswM';
@@ -45,6 +46,9 @@ async function autoMigrate() {
       if (!existing.has('current_location')) v2.push("ALTER TABLE users ADD COLUMN current_location JSONB");
       if (!existing.has('allowed_location')) v2.push("ALTER TABLE users ADD COLUMN allowed_location JSONB");
       if (!existing.has('last_seen')) v2.push("ALTER TABLE users ADD COLUMN last_seen TIMESTAMPTZ");
+
+      v2.push("ALTER TABLE users ADD COLUMN IF NOT EXISTS schedule_history JSONB DEFAULT '[]'");
+      v2.push('ALTER TABLE punches ADD COLUMN IF NOT EXISTS duration_minutes INTEGER');
 
       // Create compensations table if missing
       const { rows: compTable } = await pool.query(
@@ -195,6 +199,7 @@ app.post('/api/auth/login', async (req, res) => {
       company_name: user.company_name,
       city: user.city,
       work_schedule: user.work_schedule,
+      schedule_history: user.schedule_history,
       auto_lunch: user.auto_lunch,
       tracking_enabled: user.tracking_enabled,
       trusted_device_id: user.trusted_device_id,
@@ -265,7 +270,7 @@ app.post('/api/auth/register-company', async (req, res) => {
 // Listar todos os users da empresa
 app.get('/api/users', authMiddleware, async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT id, email, name, phone, role, city, work_schedule, auto_lunch,
+    `SELECT id, email, name, phone, role, city, work_schedule, schedule_history, auto_lunch,
             tracking_enabled, trusted_device_id, trusted_device_model,
             face_descriptor, current_location, allowed_location, last_seen,
             last_action, last_action_time, last_location, created_at
@@ -294,6 +299,20 @@ app.patch('/api/users/:id', authMiddleware, async (req, res) => {
   const sets = [];
   const vals = [];
   let idx = 1;
+
+  if (req.body.work_schedule !== undefined) {
+    if (req.user.role !== 'admin') return res.status(403).json({ error: 'Sem permissão' });
+    const from = req.body.schedule_from || localDateStr(new Date());
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(from)) return res.status(400).json({ error: 'Data de início da escala inválida' });
+    const { rows: current } = await pool.query(
+      'SELECT work_schedule, schedule_history FROM users WHERE id = $1 AND company_id = $2',
+      [id, req.user.company_id]
+    );
+    if (current.length === 0) return res.status(404).json({ error: 'Usuário não encontrado' });
+    sets.push(`schedule_history = $${idx}`);
+    vals.push(JSON.stringify(addToHistory(current[0], req.body.work_schedule, from)));
+    idx++;
+  }
 
   for (const key of allowed) {
     if (req.body[key] !== undefined) {
@@ -438,10 +457,11 @@ app.post('/api/punches', authMiddleware, async (req, res) => {
   const user = users[0];
 
   const { rows } = await pool.query(
-    `INSERT INTO punches (company_id, user_id, user_email, user_name, type, timestamp, location, device, justification)
-     VALUES ($1, $2, $3, $4, $5, NOW(), $6, $7, $8) RETURNING *`,
+    `INSERT INTO punches (company_id, user_id, user_email, user_name, type, timestamp, location, device, justification, duration_minutes)
+     VALUES ($1, $2, $3, $4, $5, NOW(), $6, $7, $8, $9) RETURNING *`,
     [user.company_id, user.id, user.email, user.name, type,
-     location ? JSON.stringify(location) : null, device || null, justification || null]
+     location ? JSON.stringify(location) : null, device || null, justification || null,
+     FIXED_LUNCH_TYPES.includes(type) ? lunchMinutesFor(user, new Date()) : null]
   );
 
   // Atualiza status do user (fire-and-forget)
@@ -463,19 +483,29 @@ app.put('/api/punches/edit-day', authMiddleware, adminOnly, async (req, res) => 
     await client.query('BEGIN');
 
     // Deletar punches existentes desse user nesse dia
-    await client.query(
+    const { rows: oldPunches } = await client.query(
       `DELETE FROM punches WHERE company_id = $1 AND user_email = $2
-       AND timestamp >= $3::date AND timestamp < ($3::date + interval '1 day')`,
+       AND timestamp >= $3::date AND timestamp < ($3::date + interval '1 day')
+       RETURNING type, duration_minutes`,
       [req.user.company_id, user_email, date]
+    );
+    const { rows: users } = await client.query(
+      'SELECT work_schedule, schedule_history FROM users WHERE company_id = $1 AND email = $2',
+      [req.user.company_id, user_email]
     );
 
     // Inserir novos
     for (const p of (newPunches || [])) {
       const ts = new Date(`${date}T${p.time}:00`);
+      let duration = null;
+      if (FIXED_LUNCH_TYPES.includes(p.type)) {
+        const previous = oldPunches.find(o => o.type === p.type);
+        duration = previous ? previous.duration_minutes : lunchMinutesFor(users[0], ts);
+      }
       await client.query(
-        `INSERT INTO punches (company_id, user_id, user_email, user_name, type, timestamp, edited_by_admin, edited_at)
-         VALUES ($1, (SELECT id FROM users WHERE company_id = $1 AND email = $2 LIMIT 1), $2, $3, $4, $5, true, NOW())`,
-        [req.user.company_id, user_email, user_name, p.type, ts]
+        `INSERT INTO punches (company_id, user_id, user_email, user_name, type, timestamp, duration_minutes, edited_by_admin, edited_at)
+         VALUES ($1, (SELECT id FROM users WHERE company_id = $1 AND email = $2 LIMIT 1), $2, $3, $4, $5, $6, true, NOW())`,
+        [req.user.company_id, user_email, user_name, p.type, ts, duration]
       );
     }
 
@@ -771,16 +801,6 @@ async function sendPushToAdmins(companyId, payload) {
 // SCHEDULE CHECKER (cron every 10 min)
 // ============================
 
-function parseTime(str) {
-  if (!str) return null;
-  const [h, m] = str.split(':').map(Number);
-  return h * 60 + m;
-}
-
-function getDayKey(date) {
-  return ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][date.getDay()];
-}
-
 async function checkSchedules() {
   try {
     const { rows: companies } = await pool.query('SELECT * FROM companies');
@@ -797,8 +817,7 @@ async function checkSchedules() {
 
       const now = new Date();
       const nowMinutes = now.getHours() * 60 + now.getMinutes();
-      const todayStr = now.toISOString().substring(0, 10);
-      const dayKey = getDayKey(now);
+      const todayStr = localDateStr(now);
 
       const { rows: holidays } = await pool.query(
         'SELECT * FROM holidays WHERE company_id = $1 AND date = $2',
@@ -806,8 +825,7 @@ async function checkSchedules() {
       );
 
       for (const user of users) {
-        const schedule = user.work_schedule || {};
-        const daySchedule = schedule[dayKey];
+        const daySchedule = dayScheduleFor(user, now);
         if (!daySchedule?.active) continue;
         const schedStart = daySchedule.start || daySchedule.entrada;
         const schedEnd = daySchedule.end || daySchedule.saida;
@@ -878,8 +896,54 @@ async function checkSchedules() {
   }
 }
 
-setInterval(checkSchedules, 10 * 60 * 1000);
-setTimeout(checkSchedules, 30 * 1000);
+async function applyAutoLunch() {
+  try {
+    const now = new Date();
+    const nowMinutes = now.getHours() * 60 + now.getMinutes();
+    const { rows: users } = await pool.query(
+      `SELECT u.*, s.auto_lunch AS company_auto_lunch
+       FROM users u LEFT JOIN settings s ON s.company_id = u.company_id
+       WHERE u.role = 'tech'`
+    );
+
+    for (const user of users) {
+      const own = user.auto_lunch;
+      const cfg = own?.override
+        ? { enabled: own.enabled, limitTime: own.limitTime, minutes: own.deductionMinutes }
+        : user.company_auto_lunch;
+      if (!cfg?.enabled || nowMinutes <= parseTime(cfg.limitTime || '15:30')) continue;
+
+      const { rows: today } = await pool.query(
+        "SELECT type FROM punches WHERE user_id = $1 AND timestamp >= $2::date AND timestamp < ($2::date + interval '1 day')",
+        [user.id, localDateStr(now)]
+      );
+      const has = (...types) => today.some(p => types.includes(p.type));
+      if (!has('entrada') || has('saida', 'saida_almoco', ...FIXED_LUNCH_TYPES)) continue;
+
+      const minutes = cfg.minutes || 60;
+      await pool.query(
+        `INSERT INTO punches (company_id, user_id, user_email, user_name, type, timestamp, device, duration_minutes)
+         VALUES ($1, $2, $3, $4, 'auto_lunch', NOW(), 'Sistema Automático', $5)`,
+        [user.company_id, user.id, user.email, user.name, minutes]
+      );
+      await sendPushToUser(user.email, {
+        title: 'Almoço automático',
+        body: `O sistema registrou um intervalo de ${minutes} min porque você passou do horário limite.`,
+        tag: `auto-lunch-${localDateStr(now)}`
+      });
+    }
+  } catch (err) {
+    console.error('Auto lunch error:', err.message);
+  }
+}
+
+async function runScheduledChecks() {
+  await checkSchedules();
+  await applyAutoLunch();
+}
+
+setInterval(runScheduledChecks, 10 * 60 * 1000);
+setTimeout(runScheduledChecks, 30 * 1000);
 
 // ============================
 // ERROR HANDLER

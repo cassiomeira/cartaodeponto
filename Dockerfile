@@ -20,5 +20,6 @@ COPY public/models ./dist/models
 EXPOSE 3000
 ENV PORT=3000
 ENV NODE_ENV=production
+ENV TZ=America/Sao_Paulo
 
 CMD ["node", "server/index.js"]

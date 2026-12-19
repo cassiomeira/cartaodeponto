@@ -20,6 +20,7 @@ CREATE TABLE users (
   role VARCHAR(20) NOT NULL DEFAULT 'tech' CHECK (role IN ('admin', 'tech')),
   city VARCHAR(255),
   work_schedule JSONB DEFAULT '{}',
+  schedule_history JSONB DEFAULT '[]',
   auto_lunch JSONB DEFAULT '{"override": false, "enabled": false, "limitTime": "15:30", "deductionMinutes": 60}',
   tracking_enabled BOOLEAN DEFAULT TRUE,
   trusted_device_id VARCHAR(255),
@@ -48,6 +49,7 @@ CREATE TABLE punches (
   location JSONB,
   device VARCHAR(50),
   justification TEXT,
+  duration_minutes INTEGER,
   edited_by_admin BOOLEAN DEFAULT FALSE,
   edited_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ DEFAULT NOW()
